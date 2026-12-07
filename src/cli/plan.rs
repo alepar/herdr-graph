@@ -6,7 +6,7 @@
 //! user and runs `apply <pl> --confirm <hash> --confirmed-by user-relay`; the harness asks the user to
 //! approve that command (spec §3).
 use crate::cli::daemon_error;
-use crate::daemon::client::{CallMode, EXIT_STILL_RUNNING, call_daemon};
+use crate::daemon::client::{CallMode, EXIT_STILL_RUNNING};
 use clap::Subcommand;
 use serde_json::{Value, json};
 
@@ -99,9 +99,10 @@ pub fn run(cmd: Commands) -> anyhow::Result<ExitCode> {
 
 /// The whole plan → confirm flow, reused by other command groups.
 pub fn plan_flow(words: Vec<String>, json: bool) -> anyhow::Result<ExitCode> {
-    let reply = match call_daemon("plan.create", json!({ "words": words }), CallMode::Ensure) {
+    let reply = match daemon_error::call("plan.create", json!({ "words": words }), CallMode::Ensure)
+    {
         Ok(v) => v,
-        Err(e) => return Ok(daemon_error::report(e)),
+        Err(code) => return Ok(code),
     };
     let tty = prompt_terminal(std::io::stdin().is_terminal(), |k| std::env::var_os(k));
     match decide(tty, json) {
@@ -134,13 +135,13 @@ pub fn plan_flow(words: Vec<String>, json: bool) -> anyhow::Result<ExitCode> {
                 println!("not applied");
                 return Ok(ExitCode::SUCCESS);
             }
-            let result = match call_daemon(
+            let result = match daemon_error::call(
                 "plan.apply",
                 json!({ "plan": reply["plan_id"], "confirm": reply["hash"], "mode": "tty" }),
                 CallMode::Ensure,
             ) {
                 Ok(v) => v,
-                Err(e) => return Ok(daemon_error::report(e)),
+                Err(code) => return Ok(code),
             };
             report_apply(&result)
         }
@@ -157,13 +158,13 @@ fn apply(
             "confirmation required; there is no bypass (apply <pl> --confirm <hash> --confirmed-by user-relay)"
         );
     };
-    let result = match call_daemon(
+    let result = match daemon_error::call(
         "plan.apply",
         json!({ "plan": plan, "confirm": confirm, "mode": "relay" }),
         CallMode::Ensure,
     ) {
         Ok(v) => v,
-        Err(e) => return Ok(daemon_error::report(e)),
+        Err(code) => return Ok(code),
     };
     report_apply(&result)
 }

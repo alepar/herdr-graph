@@ -11,7 +11,7 @@
 //! like `status`) and `session-report` (a hook path that must never fail; on any error it spools the report
 //! for the daemon to ingest instead of reporting to an agent).
 use crate::daemon::client::{
-    ClientError, EXIT_DAEMON_UNAVAILABLE, EXIT_INTEGRITY, EXIT_NO_INSTANCE,
+    CallMode, ClientError, EXIT_DAEMON_UNAVAILABLE, EXIT_INTEGRITY, EXIT_NO_INSTANCE, call_daemon,
 };
 use crate::ipc::IpcErrorCode;
 use crate::ports::store::StoreError;
@@ -105,6 +105,15 @@ pub fn report(e: ClientError) -> ExitCode {
     let f = classify(&e);
     eprintln!("{}", f.line);
     ExitCode::from(f.code)
+}
+
+/// Call `kind` on the daemon, reporting any `ClientError` to stderr and returning its exit code.
+pub fn call(
+    kind: &str,
+    args: serde_json::Value,
+    mode: CallMode,
+) -> Result<serde_json::Value, ExitCode> {
+    call_daemon(kind, args, mode).map_err(report)
 }
 
 /// A local `StoreError::Integrity` (daemon-free readers such as `show`) as the exit-6 failure; None otherwise.

@@ -6,6 +6,7 @@
 //! complete snapshot: in-flight effects are re-correlated by token/nonce, then the committed intent is reconciled)
 //! → only then register the background loops and command handlers. Each step is recorded in the journal meta as
 //! `startup:<n>` so a restart test can assert the order.
+use super::threads_lazy::{Endpoint, LazyMap, LazyThreads};
 use crate::daemon::{DaemonCtx, registry::Registry};
 use crate::journal::Journal;
 use crate::observe::RuntimeLoop;
@@ -26,7 +27,7 @@ use crate::threads::discovery::DiscoveryInputs;
 use crate::transcripts::Transcripts;
 use crate::writer::{MutationRegistry, WRITER_HALTED, WriterConfig, WriterCore};
 use serde_json::json;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -99,7 +100,7 @@ impl Services {
     pub fn from_env(ctx: &DaemonCtx) -> anyhow::Result<Self> {
         #[cfg(feature = "test-support")]
         if std::env::var("HG_TEST_FAKE_SERVICES").as_deref() == Ok("1") {
-            return Ok(fakes::services(ctx));
+            return Ok(super::fakes::services(ctx));
         }
         let herdr = Arc::new(crate::herdr::HerdrClient::new(ctx.herdr_socket.clone()));
         let env = crate::config::Env::from_process();
@@ -107,12 +108,16 @@ impl Services {
             &env,
             &crate::config::plugin_config_dir_via_herdr,
         );
-        let (threads, pane_seat_map, seat_view, seat_view_error, seat_refusals) =
-            production_ports(ctx, DiscoveryInputs::from_process(configured));
-        let mut services = Self::new(herdr, threads, pane_seat_map, Arc::new(SystemClock));
-        services.seat_view = seat_view;
-        services.seat_view_error = seat_view_error;
-        services.seat_refusals = seat_refusals;
+        let ports = production_ports(ctx, DiscoveryInputs::from_process(configured));
+        let mut services = Self::new(
+            herdr,
+            ports.threads,
+            ports.pane_seat_map,
+            Arc::new(SystemClock),
+        );
+        services.seat_view = ports.seat_view;
+        services.seat_view_error = ports.seat_view_error;
+        services.seat_refusals = ports.seat_refusals;
         Ok(services)
     }
 }
@@ -123,34 +128,35 @@ pub fn production_threads(
     ctx: &DaemonCtx,
     inputs: DiscoveryInputs,
 ) -> (Arc<dyn ThreadsPort>, Arc<dyn PaneSeatMap>) {
-    let (threads, map, _, _, _) = production_ports(ctx, inputs);
-    (threads, map)
+    let ports = production_ports(ctx, inputs);
+    (ports.threads, ports.pane_seat_map)
 }
 
-type ProductionPorts = (
-    Arc<dyn ThreadsPort>,
-    Arc<dyn PaneSeatMap>,
-    Arc<dyn ThreadsSeatView>,
-    SeatViewError,
-    SeatRefusals,
-);
+/// Production threads ports built over one shared lazy endpoint.
+pub struct ThreadsPorts {
+    pub threads: Arc<dyn ThreadsPort>,
+    pub pane_seat_map: Arc<dyn PaneSeatMap>,
+    pub seat_view: Arc<dyn ThreadsSeatView>,
+    pub seat_view_error: SeatViewError,
+    pub seat_refusals: SeatRefusals,
+}
 
 /// `production_threads` plus the seat view over the same lazily located endpoint and its rejection slot.
-pub fn production_ports(ctx: &DaemonCtx, inputs: DiscoveryInputs) -> ProductionPorts {
-    let endpoint = Arc::new(lazy::Endpoint::from_env(ctx, inputs));
+pub fn production_ports(ctx: &DaemonCtx, inputs: DiscoveryInputs) -> ThreadsPorts {
+    let endpoint = Arc::new(Endpoint::from_env(ctx, inputs));
     // Bind a genuinely unused graph before its first writer commit. Discovery failure remains
     // a visible per-call error, not a startup failure or permission to adopt legacy records.
     let _ = endpoint.locate();
-    let map = Arc::new(lazy::LazyMap::new(endpoint.clone()));
+    let map = Arc::new(LazyMap::new(endpoint.clone()));
     let seat_view_error = map.seat_view_error();
     let seat_refusals = map.seat_refusals();
-    (
-        Arc::new(lazy::LazyThreads::new(endpoint)),
-        map.clone(),
-        map,
+    ThreadsPorts {
+        threads: Arc::new(LazyThreads::new(endpoint)),
+        pane_seat_map: map.clone(),
+        seat_view: map,
         seat_view_error,
         seat_refusals,
-    )
+    }
 }
 
 /// Every organizational and internal mutation, registered once. Returns the kind registry (shared with the
@@ -329,16 +335,17 @@ pub async fn compose_with(
     // 6. Loops, commands and status providers.
     register_commands(
         reg,
-        &kinds,
-        &plans,
-        &store,
-        &writer_port,
-        &clock,
-        &journal,
-        &herdr,
-        &threads,
-        &pane_seat_map,
-        paths.root.clone(),
+        &CommandDeps {
+            kinds: &kinds,
+            plans: &plans,
+            store: &store,
+            writer: &writer_port,
+            clock: &clock,
+            journal: &journal,
+            herdr: &herdr,
+            pane_seat_map: &pane_seat_map,
+            instance: &paths.root,
+        },
     );
     transcripts.register_commands(reg);
     register_writer_commands(reg, &writer);
@@ -395,64 +402,63 @@ pub async fn compose_with(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn register_commands(
-    reg: &mut Registry,
-    kinds: &Arc<KindRegistry>,
-    plans: &Arc<PlanStore>,
-    store: &Arc<dyn Store>,
-    writer: &Arc<dyn Writer>,
-    clock: &Arc<dyn Clock>,
-    journal: &Arc<Journal>,
-    herdr: &Arc<dyn HerdrApi>,
-    _threads: &Arc<dyn ThreadsPort>,
-    pane_seat_map: &Arc<dyn PaneSeatMap>,
-    instance: PathBuf,
-) {
-    let plan_deps = |instance: &PathBuf| PlanDeps {
-        kinds: kinds.clone(),
-        plans: plans.clone(),
-        store: store.clone(),
-        writer: writer.clone(),
-        clock: clock.clone(),
-        instance: instance.clone(),
+struct CommandDeps<'a> {
+    kinds: &'a Arc<KindRegistry>,
+    plans: &'a Arc<PlanStore>,
+    store: &'a Arc<dyn Store>,
+    writer: &'a Arc<dyn Writer>,
+    clock: &'a Arc<dyn Clock>,
+    journal: &'a Arc<Journal>,
+    herdr: &'a Arc<dyn HerdrApi>,
+    pane_seat_map: &'a Arc<dyn PaneSeatMap>,
+    instance: &'a Path,
+}
+
+fn register_commands(reg: &mut Registry, d: &CommandDeps<'_>) {
+    let plan_deps = || PlanDeps {
+        kinds: d.kinds.clone(),
+        plans: d.plans.clone(),
+        store: d.store.clone(),
+        writer: d.writer.clone(),
+        clock: d.clock.clone(),
+        instance: d.instance.to_path_buf(),
     };
     crate::plan::commands::register_commands_live(
         reg,
-        plan_deps(&instance),
+        plan_deps(),
         crate::plan::commands::LiveSources {
-            herdr: Some(herdr.clone()),
-            seats: Some(pane_seat_map.clone()),
+            herdr: Some(d.herdr.clone()),
+            seats: Some(d.pane_seat_map.clone()),
         },
     );
     crate::plan::ops::register_commands(
         reg,
         OpsDeps {
-            journal: journal.clone(),
-            store: store.clone(),
-            clock: clock.clone(),
+            journal: d.journal.clone(),
+            store: d.store.clone(),
+            clock: d.clock.clone(),
         },
     );
     crate::undo::register_commands(
         reg,
         crate::undo::UndoDeps {
-            store: store.clone(),
-            kinds: kinds.clone(),
-            plans: plans.clone(),
-            writer: writer.clone(),
-            clock: clock.clone(),
-            instance: instance.clone(),
-            herdr: herdr.clone(),
+            store: d.store.clone(),
+            kinds: d.kinds.clone(),
+            plans: d.plans.clone(),
+            writer: d.writer.clone(),
+            clock: d.clock.clone(),
+            instance: d.instance.to_path_buf(),
+            herdr: d.herdr.clone(),
         },
     );
-    crate::threads::register_commands(reg, store.clone());
+    crate::threads::register_commands(reg, d.store.clone());
     crate::bootstrap::register_commands(
         reg,
         crate::bootstrap::BootstrapDeps {
-            plan: Arc::new(plan_deps(&instance)),
-            journal: journal.clone(),
-            herdr: Some(herdr.clone()),
-            seats: Some(pane_seat_map.clone()),
+            plan: Arc::new(plan_deps()),
+            journal: d.journal.clone(),
+            herdr: Some(d.herdr.clone()),
+            seats: Some(d.pane_seat_map.clone()),
         },
     );
 }
@@ -609,10 +615,17 @@ pub(crate) fn reconciler_status(j: &Journal) -> serde_json::Value {
     use crate::model::effect::EffectStatus::{
         BlockedNeedsHuman, Failed, NeedsRevision, Pending, Unknown,
     };
-    let n = |s| j.effects_with_status(&[s]).map(|v| v.len()).unwrap_or(0);
-    let mut attention = j
-        .effects_with_status(&[NeedsRevision, BlockedNeedsHuman, Failed])
-        .unwrap_or_default();
+    let counts = j.effect_status_counts().unwrap_or_default();
+    let n = |s| counts.get(&s).copied().unwrap_or(0);
+    let needs_rev = n(NeedsRevision);
+    let blocked = n(BlockedNeedsHuman);
+    let failed = n(Failed);
+    let mut attention = if needs_rev + blocked + failed > 0 {
+        j.effects_with_status(&[NeedsRevision, BlockedNeedsHuman, Failed])
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     attention.reverse();
     let attention: Vec<_> = attention
         .iter()
@@ -635,9 +648,9 @@ pub(crate) fn reconciler_status(j: &Journal) -> serde_json::Value {
     json!({
         "pending_effects": n(Pending),
         "unknown_effects": n(Unknown),
-        "needs_revision_effects": n(NeedsRevision),
-        "blocked_effects": n(BlockedNeedsHuman),
-        "failed_effects": n(Failed),
+        "needs_revision_effects": needs_rev,
+        "blocked_effects": blocked,
+        "failed_effects": failed,
         "pending_notices": pending_notices,
         "attention": attention,
     })
@@ -719,1403 +732,5 @@ mod tests {
             ],
             "newest first, with last_error"
         );
-    }
-}
-
-/// Production ports that find the herdr-threads service lazily: it may start after the daemon, and a stopped
-/// service must only fail calls (their effects retry), never startup.
-mod lazy {
-    use super::*;
-    use crate::model::HerdrPaneId;
-    use crate::model::clone::{InvitationState, InviteConstraint};
-    use crate::threads::discovery::resolve_state_dir;
-    use crate::threads::{Discovered, ServiceThreads, ThreadsSeatMap};
-
-    /// Every failure the endpoint itself raises (explicit config, namespace guard and bind, host claim, intent
-    /// dir) is graph-local: `Disconnected` with a `graph-local: ` prefix, so restore calls retry it in the same
-    /// incarnation. `Rejected` stays reserved for answers threads itself returned.
-    pub struct Endpoint {
-        inputs: DiscoveryInputs,
-        explicit: Result<Option<Discovered>, String>,
-        herdr_socket: PathBuf,
-        intents: PathBuf,
-        graph_root: PathBuf,
-    }
-
-    impl Endpoint {
-        pub fn from_env(ctx: &DaemonCtx, inputs: DiscoveryInputs) -> Self {
-            let explicit = parse_explicit(
-                std::env::var_os("HERDR_GRAPH_THREADS_SOCKET"),
-                std::env::var_os("HERDR_GRAPH_THREADS_INSTANCE"),
-            );
-            Self {
-                inputs,
-                explicit,
-                herdr_socket: ctx.herdr_socket.clone(),
-                intents: ctx.paths.threads_intents.clone(),
-                graph_root: ctx.paths.root.clone(),
-            }
-        }
-
-        pub(super) fn locate(&self) -> Result<Discovered, ThreadsError> {
-            if let Some(d) = self
-                .explicit
-                .as_ref()
-                .map_err(|e| ThreadsError::Disconnected(format!("graph-local: {e}")))?
-            {
-                self.bind(d.instance)?;
-                return Ok(d.clone());
-            }
-            let found = resolve_state_dir(&self.inputs).map_err(ThreadsError::Disconnected)?;
-            let Some((dir, source)) = found else {
-                return Err(ThreadsError::Disconnected(
-                    "herdr-threads state directory not found (looked at HERDR_GRAPH_THREADS_STATE_DIR, threads_state_dir in config.toml, \
-                     the herdr-threads sibling of the plugin state dir, $XDG_STATE_HOME/herdr/plugins/herdr-threads and \
-                     ~/.local/state/herdr/plugins/herdr-threads); install/start herdr-threads or set threads_state_dir in config.toml"
-                        .into(),
-                ));
-            };
-            let discovered = crate::threads::discover(&dir, &self.herdr_socket).map_err(|e| {
-                // A daemon below the 3.6.0 floor is running: name the upgrade, retried after it.
-                if e.kind() == std::io::ErrorKind::Unsupported {
-                    return ThreadsError::Disconnected(e.to_string());
-                }
-                ThreadsError::Disconnected(format!(
-                    "herdr-threads is not running (state dir {} from {source}): {e}",
-                    dir.display()
-                ))
-            })?;
-            self.bind(discovered.instance)?;
-            Ok(discovered)
-        }
-
-        /// The Herdr host locator of graph's panes. RuntimeContext canonicalizes the selected host parent
-        /// consistently with threads.
-        fn host(&self) -> Result<herdr_threads::protocol::ids::HostLocator, ThreadsError> {
-            herdr_threads::daemon::paths::RuntimeContext::explicit(
-                self.graph_root.clone(),
-                self.herdr_socket.clone(),
-                None,
-            )
-            .and_then(|context| context.claim_host())
-            .map_err(|e| ThreadsError::Disconnected(format!("graph-local: host claim: {e}")))
-        }
-
-        async fn guard(&self) -> Result<std::fs::File, ThreadsError> {
-            crate::threads::namespace::guard(&self.graph_root)
-                .await
-                .map_err(|e| ThreadsError::Disconnected(format!("graph-local: {e}")))
-        }
-
-        fn bind(&self, node: herdr_threads::node::NodeUuid) -> Result<(), ThreadsError> {
-            crate::threads::namespace::ensure(&self.intents, node, Some(&self.graph_root))
-                .map_err(|e| ThreadsError::Disconnected(format!("graph-local: {e}")))
-        }
-    }
-
-    fn parse_explicit(
-        socket: Option<std::ffi::OsString>,
-        node: Option<std::ffi::OsString>,
-    ) -> Result<Option<Discovered>, String> {
-        match (socket, node) {
-            (None, None) => Ok(None),
-            (Some(socket), Some(node)) => {
-                let path = PathBuf::from(socket);
-                if !path.is_absolute() {
-                    return Err("HERDR_GRAPH_THREADS_SOCKET must be an absolute socket path".into());
-                }
-                let instance = node.to_str().ok_or("HERDR_GRAPH_THREADS_INSTANCE must be UTF-8")?
-                    .parse().map_err(|e| format!("invalid HERDR_GRAPH_THREADS_INSTANCE: {e}"))?;
-                Ok(Some(Discovered { socket: path, instance }))
-            }
-            _ => Err("HERDR_GRAPH_THREADS_SOCKET and HERDR_GRAPH_THREADS_INSTANCE must be configured together".into()),
-        }
-    }
-
-    pub struct LazyThreads {
-        endpoint: Arc<Endpoint>,
-        inner: Arc<Mutex<Option<(Discovered, PathBuf, Arc<ServiceThreads>)>>>,
-    }
-
-    impl LazyThreads {
-        pub fn new(endpoint: Arc<Endpoint>) -> Self {
-            Self {
-                endpoint,
-                inner: Arc::new(Mutex::new(None)),
-            }
-        }
-
-        async fn get_async(&self) -> Result<Arc<ServiceThreads>, ThreadsError> {
-            let me = Self {
-                endpoint: self.endpoint.clone(),
-                inner: self.inner.clone(),
-            };
-            tokio::task::spawn_blocking(move || me.get())
-                .await
-                .map_err(|e| ThreadsError::Disconnected(e.to_string()))?
-        }
-
-        fn get(&self) -> Result<Arc<ServiceThreads>, ThreadsError> {
-            let mut slot = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let d = self.endpoint.locate()?;
-            let intents = crate::threads::namespace::intent_dir(
-                &self.endpoint.intents,
-                &self.endpoint.graph_root,
-            )
-            .or_else(|e| {
-                if !self.endpoint.graph_root.join(".git").exists() {
-                    Ok(self.endpoint.intents.clone())
-                } else {
-                    Err(e)
-                }
-            })
-            .map_err(|e| ThreadsError::Disconnected(format!("graph-local: intent dir: {e}")))?;
-            if let Some((cached, journal, t)) = &*slot {
-                if cached == &d && journal == &intents {
-                    return Ok(t.clone());
-                }
-            }
-            *slot = None;
-            let host = self.endpoint.host()?;
-            let t = ServiceThreads::with_system_clock(
-                d.socket.clone(),
-                intents.clone(),
-                d.instance,
-                host,
-            )
-            .map_err(|e| ThreadsError::Disconnected(format!("threads intent journal: {e}")))?;
-            let t = Arc::new(t);
-            *slot = Some((d, intents, t.clone()));
-            Ok(t)
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl ThreadsPort for LazyThreads {
-        async fn ensure_thread(
-            &self,
-            scope: ChannelScope,
-            topic: &str,
-            op_key: &OpKey,
-        ) -> Result<ThreadRef, ThreadsError> {
-            let _guard = self.endpoint.guard().await?;
-            self.get_async()
-                .await?
-                .ensure_thread(scope, topic, op_key)
-                .await
-        }
-        async fn invite(
-            &self,
-            thread: &ThreadRef,
-            seat: &ThreadsSeatRef,
-            constraint: InviteConstraint,
-            op_key: &OpKey,
-        ) -> Result<(), ThreadsError> {
-            let _guard = self.endpoint.guard().await?;
-            self.get_async()
-                .await?
-                .invite(thread, seat, constraint, op_key)
-                .await
-        }
-        async fn membership(
-            &self,
-            thread: &ThreadRef,
-            seat: &ThreadsSeatRef,
-        ) -> Result<Option<InvitationState>, ThreadsError> {
-            let _guard = self.endpoint.guard().await?;
-            self.get_async().await?.membership(thread, seat).await
-        }
-        async fn membership_detail(
-            &self,
-            thread: &ThreadRef,
-            seat: &ThreadsSeatRef,
-        ) -> Result<Option<MembershipDetail>, ThreadsError> {
-            let _guard = self.endpoint.guard().await?;
-            self.get_async()
-                .await?
-                .membership_detail(thread, seat)
-                .await
-        }
-        async fn notify(
-            &self,
-            thread: &ThreadRef,
-            severity: Severity,
-            body: &str,
-            op_key: &OpKey,
-        ) -> Result<(), ThreadsError> {
-            let _guard = self.endpoint.guard().await?;
-            self.get_async()
-                .await?
-                .notify(thread, severity, body, op_key)
-                .await
-        }
-        async fn set_topic(
-            &self,
-            thread: &ThreadRef,
-            topic: &str,
-            op_key: &OpKey,
-        ) -> Result<(), ThreadsError> {
-            let _guard = self.endpoint.guard().await?;
-            self.get_async()
-                .await?
-                .set_topic(thread, topic, op_key)
-                .await
-        }
-        async fn release_requirement(
-            &self,
-            thread: &ThreadRef,
-            seat: &ThreadsSeatRef,
-            op_key: &OpKey,
-        ) -> Result<(), ThreadsError> {
-            let _guard = self.endpoint.guard().await?;
-            self.get_async()
-                .await?
-                .release_requirement(thread, seat, op_key)
-                .await
-        }
-        async fn send_request(
-            &self,
-            thread: &ThreadRef,
-            recipients: &[ThreadsSeatRef],
-            body: &str,
-            op_key: &OpKey,
-        ) -> Result<MessageRef, ThreadsError> {
-            let _guard = self.endpoint.guard().await?;
-            self.get_async()
-                .await?
-                .send_request(thread, recipients, body, op_key)
-                .await
-        }
-        async fn receipt_state(
-            &self,
-            messages: &[MessageRef],
-        ) -> Result<Vec<MessageReceipts>, ThreadsError> {
-            let _guard = self.endpoint.guard().await?;
-            self.get_async().await?.receipt_state(messages).await
-        }
-        async fn reserve_continuity_key(
-            &self,
-            key: &str,
-            seat: Option<&ThreadsSeatRef>,
-            op: &OpKey,
-        ) -> Result<ReserveOutcome, ThreadsError> {
-            let _guard = self.endpoint.guard().await?;
-            self.get_async()
-                .await?
-                .reserve_continuity_key(key, seat, op)
-                .await
-        }
-        async fn unretire_seat(
-            &self,
-            seat: &ThreadsSeatRef,
-            op: &OpKey,
-        ) -> Result<(), ThreadsError> {
-            let _guard = self.endpoint.guard().await?;
-            self.get_async().await?.unretire_seat(seat, op).await
-        }
-        async fn finalize_retirement(
-            &self,
-            seat: &ThreadsSeatRef,
-            op: &OpKey,
-        ) -> Result<(), ThreadsError> {
-            let _guard = self.endpoint.guard().await?;
-            self.get_async().await?.finalize_retirement(seat, op).await
-        }
-        async fn resurrect_seat(
-            &self,
-            seat: &ThreadsSeatRef,
-            pane: &HerdrPaneId,
-            replace: Option<&ThreadsSeatRef>,
-            op: &OpKey,
-        ) -> SeatRestoreOutcome {
-            let _guard = match self.endpoint.guard().await {
-                Ok(g) => g,
-                Err(e) => return SeatRestoreOutcome::from_error(&e),
-            };
-            match self.get_async().await {
-                Ok(t) => t.resurrect_seat(seat, pane, replace, op).await,
-                Err(e) => SeatRestoreOutcome::from_error(&e),
-            }
-        }
-        async fn rebind_held_seat(
-            &self,
-            seat: &ThreadsSeatRef,
-            pane: &HerdrPaneId,
-            op: &OpKey,
-        ) -> SeatRestoreOutcome {
-            let _guard = match self.endpoint.guard().await {
-                Ok(g) => g,
-                Err(e) => return SeatRestoreOutcome::from_error(&e),
-            };
-            match self.get_async().await {
-                Ok(t) => t.rebind_held_seat(seat, pane, op).await,
-                Err(e) => SeatRestoreOutcome::from_error(&e),
-            }
-        }
-        async fn release_continuity_key(&self, key: &str, op: &OpKey) -> Result<(), ThreadsError> {
-            let _guard = self.endpoint.guard().await?;
-            self.get_async()
-                .await?
-                .release_continuity_key(key, op)
-                .await
-        }
-        async fn delivery_capability(&self) -> Result<DeliveryCapability, ThreadsError> {
-            let _guard = self.endpoint.guard().await?;
-            self.get_async().await?.delivery_capability().await
-        }
-    }
-
-    /// A seat map together with the shared `threads-calls.lock` guard taken before it was located; keep it
-    /// alive until the delegated threads call returns so a ThreadsReconnect cannot commit mid-call.
-    struct Guarded {
-        _guard: std::fs::File,
-        map: Arc<ThreadsSeatMap>,
-    }
-
-    pub struct LazyMap {
-        endpoint: Arc<Endpoint>,
-        inner: Arc<Mutex<Option<(Discovered, Arc<ThreadsSeatMap>)>>>,
-        seat_view_error: SeatViewError,
-        seat_refusals: SeatRefusals,
-    }
-
-    impl LazyMap {
-        pub fn new(endpoint: Arc<Endpoint>) -> Self {
-            Self {
-                endpoint,
-                inner: Arc::new(Mutex::new(None)),
-                seat_view_error: SeatViewError::default(),
-                seat_refusals: SeatRefusals::default(),
-            }
-        }
-
-        /// The slot holding the seats the last read refused one by one, for the `threads` status component.
-        pub fn seat_refusals(&self) -> SeatRefusals {
-            self.seat_refusals.clone()
-        }
-
-        /// The slot holding the last Rejected/Unsupported seat read, for the `threads` status component.
-        pub fn seat_view_error(&self) -> SeatViewError {
-            self.seat_view_error.clone()
-        }
-
-        /// The seat map for the currently located endpoint, rebuilt when discovery points elsewhere.
-        async fn map(&self) -> Result<Guarded, ThreadsError> {
-            let guard = self.endpoint.guard().await?;
-            let me = Self {
-                endpoint: self.endpoint.clone(),
-                inner: self.inner.clone(),
-                seat_view_error: self.seat_view_error.clone(),
-                seat_refusals: self.seat_refusals.clone(),
-            };
-            let map = tokio::task::spawn_blocking(move || {
-                let mut slot = me.inner.lock().unwrap_or_else(|e| e.into_inner());
-                let d = me.endpoint.locate()?;
-                if slot.as_ref().is_none_or(|(cached, _)| cached != &d) {
-                    *slot = None;
-                    let clock: Arc<dyn herdr_threads::protocol::time::Clock> =
-                        Arc::new(herdr_threads::app::SystemClock::new());
-                    let host = me.endpoint.host()?;
-                    let m = Arc::new(ThreadsSeatMap::new(
-                        d.socket.clone(),
-                        d.instance,
-                        clock,
-                        host,
-                    ));
-                    *slot = Some((d, m));
-                }
-                Ok::<_, ThreadsError>(slot.as_ref().unwrap().1.clone())
-            })
-            .await
-            .map_err(|e| ThreadsError::Disconnected(e.to_string()))??;
-            Ok(Guarded { _guard: guard, map })
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl PaneSeatMap for LazyMap {
-        async fn seat_for(
-            &self,
-            pane: &HerdrPaneId,
-        ) -> Result<Option<ThreadsSeatRef>, ThreadsError> {
-            let g = self.map().await?;
-            g.map.seat_for(pane).await
-        }
-
-        async fn resolve_seat(
-            &self,
-            pane: &HerdrPaneId,
-            op: &crate::ports::threads::OpKey,
-        ) -> Result<crate::threads::mapping::SeatResolution, ThreadsError> {
-            let g = self.map().await?;
-            g.map.resolve_seat(pane, op).await
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl ThreadsSeatView for LazyMap {
-        async fn inspect(
-            &self,
-            seats: &[ThreadsSeatRef],
-        ) -> Result<std::collections::BTreeMap<ThreadsSeatRef, SeatStatus>, ThreadsError> {
-            let read = async {
-                let g = self.map().await?;
-                let read = g.map.inspect(seats).await;
-                if read.is_ok() {
-                    *self.seat_refusals.lock().unwrap_or_else(|e| e.into_inner()) = g
-                        .map
-                        .refusals()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
-                }
-                read
-            }
-            .await;
-            // A refusal is remembered for `status`; transient transport errors leave it as it was.
-            let mut slot = self
-                .seat_view_error
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            match &read {
-                Ok(_) => *slot = None,
-                Err(e @ (ThreadsError::Rejected(_) | ThreadsError::Unsupported)) => {
-                    *slot = Some(e.to_string())
-                }
-                Err(_) => {}
-            }
-            read
-        }
-    }
-    #[cfg(test)]
-    mod namespace_tests {
-        use super::*;
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-        #[test]
-        fn explicit_node_override_is_canonical_and_never_silently_falls_back() {
-            assert!(parse_explicit(None, None).unwrap().is_none());
-            for node in [
-                "",
-                "123e4567-e89b-12d3-a456-426614174001",
-                "ABCDEF1234567890abcdef1234567890",
-                "not-a-node",
-            ] {
-                assert!(parse_explicit(Some("/threads.sock".into()), Some(node.into())).is_err());
-            }
-            assert!(parse_explicit(Some("/threads.sock".into()), None).is_err());
-            assert!(parse_explicit(None, Some("a".repeat(32).into())).is_err());
-            assert!(
-                parse_explicit(Some("relative.sock".into()), Some("a".repeat(32).into())).is_err()
-            );
-            let d = parse_explicit(Some("/threads.sock".into()), Some("a".repeat(32).into()))
-                .unwrap()
-                .unwrap();
-            assert_eq!(d.instance.to_string(), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
-        }
-
-        #[tokio::test]
-        async fn reconnect_background_connection_probe_reports_healthy() {
-            use crate::plan::kinds_extra::testkit::{commit, fx};
-            use crate::ports::store::Store;
-            let fx = fx();
-            commit(
-                &fx,
-                &format!(
-                    "threads reconnect --from legacy --to {} --head {}",
-                    "02".repeat(16),
-                    fx.store.head().unwrap().0
-                ),
-            );
-            let threads = Arc::new(crate::threads::FakeThreads::new());
-            threads.enforce_namespace(fx.deps.instance.clone());
-            let mut registry = Registry::default();
-            register_threads_connection(&mut registry, threads, fx.deps.instance.clone());
-            let (stop, shutdown) = crate::daemon::registry::shutdown_channel();
-            let (_, run) = registry.take_loops().pop().unwrap();
-            let handle = tokio::spawn(run(shutdown));
-            for _ in 0..100 {
-                if registry.status_components()["threads"]
-                    .get("note")
-                    .is_none()
-                {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            let component = registry.status_components()["threads"].clone();
-            stop.send(true).unwrap();
-            handle.await.unwrap().unwrap();
-            assert_eq!(component["connected"], true, "{component}");
-        }
-
-        /// A threads stand-in that answers one `SeatInspect` with threads' own `Unsupported` refusal.
-        fn refusing_seat_inspect(socket: &std::path::Path) -> tokio::task::JoinHandle<()> {
-            use herdr_threads::daemon::transport::{read_frame, write_frame};
-            use herdr_threads::protocol::commands::Command;
-            use herdr_threads::protocol::results::{ApiError, ErrorCode};
-            use herdr_threads::protocol::wire::{PROTOCOL_VERSION, WireRequest, WireResponse};
-            let listener = tokio::net::UnixListener::bind(socket).unwrap();
-            tokio::spawn(async move {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let request: WireRequest =
-                    serde_json::from_slice(&read_frame(&mut stream).await.unwrap()).unwrap();
-                assert!(matches!(request.command, Command::SeatInspect(_)));
-                let response = WireResponse {
-                    version: PROTOCOL_VERSION,
-                    request_id: request.request_id,
-                    instance: request.expected_instance,
-                    daemon_boot: "123e4567-e89b-12d3-a456-426614174001".into(),
-                    result: Err(ApiError::constructor_for(ErrorCode::Unsupported)(
-                        "unsupported command",
-                    )),
-                };
-                write_frame(&mut stream, &serde_json::to_vec(&response).unwrap())
-                    .await
-                    .unwrap();
-            })
-        }
-
-        #[tokio::test]
-        async fn seat_view_rejection_is_visible_in_threads_status_and_records_nothing() {
-            use crate::ports::store::Store;
-            let dir = tempfile::tempdir().unwrap();
-            // A service this graph cannot use: threads itself answers the seat read `Unsupported`, as one
-            // older than the pin does. (A graph-local failure is retryable and never shows here.)
-            let socket = dir.path().join("old.sock");
-            let peer = refusing_seat_inspect(&socket);
-            let endpoint = Arc::new(Endpoint {
-                inputs: DiscoveryInputs::default(),
-                explicit: Ok(Some(Discovered {
-                    socket,
-                    instance: herdr_threads::node::NodeUuid::from_bytes([1; 16]),
-                })),
-                herdr_socket: dir.path().join("host.sock"),
-                intents: dir.path().join("graph/.graph-local/threads-intents"),
-                graph_root: dir.path().join("graph"),
-            });
-            crate::store::init::init_instance(&endpoint.graph_root).unwrap();
-            let store = crate::store::GitStore::open(&endpoint.graph_root).unwrap();
-            let head = store.head().unwrap();
-            let view = LazyMap::new(endpoint.clone());
-            let mut registry = Registry::default();
-            register_threads_connection_with(
-                &mut registry,
-                Arc::new(crate::threads::FakeThreads::new()),
-                endpoint.graph_root.clone(),
-                SeatSlots {
-                    error: view.seat_view_error(),
-                    ..Default::default()
-                },
-            );
-            assert!(
-                registry.status_components()["threads"]
-                    .get("seat_view_error")
-                    .is_none(),
-                "no read yet, nothing to show"
-            );
-            let err = view
-                .inspect(&[ThreadsSeatRef("seat-a".into())])
-                .await
-                .unwrap_err();
-            assert!(matches!(err, ThreadsError::Unsupported), "{err:?}");
-            peer.await.unwrap();
-            let component = registry.status_components()["threads"].clone();
-            assert_eq!(
-                component["seat_view_error"],
-                json!(err.to_string()),
-                "{component}"
-            );
-            assert_eq!(
-                store.head().unwrap(),
-                head,
-                "a refused read commits nothing"
-            );
-        }
-
-        #[tokio::test]
-        async fn transient_seat_read_failure_leaves_status_unchanged() {
-            let dir = tempfile::tempdir().unwrap();
-            let endpoint = Arc::new(Endpoint {
-                inputs: DiscoveryInputs::default(),
-                explicit: Ok(Some(Discovered {
-                    socket: dir.path().join("nobody-listens.sock"),
-                    instance: herdr_threads::node::NodeUuid::from_bytes([1; 16]),
-                })),
-                herdr_socket: dir.path().join("host.sock"),
-                intents: dir.path().join("graph/.graph-local/threads-intents"),
-                graph_root: dir.path().join("graph"),
-            });
-            crate::store::init::init_instance(&endpoint.graph_root).unwrap();
-            let view = LazyMap::new(endpoint);
-            let err = view
-                .inspect(&[ThreadsSeatRef("seat-a".into())])
-                .await
-                .unwrap_err();
-            assert!(
-                !matches!(err, ThreadsError::Rejected(_) | ThreadsError::Unsupported),
-                "{err:?}"
-            );
-            assert_eq!(
-                *view.seat_view_error().lock().unwrap(),
-                None,
-                "status keeps its meaning"
-            );
-        }
-
-        #[tokio::test]
-        async fn delegated_seat_call_holds_the_threads_calls_guard() {
-            let dir = tempfile::tempdir().unwrap();
-            let socket = dir.path().join("t.sock");
-            // Accepts connections and never answers: the delegated call stays in flight.
-            let _idle = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-            let endpoint = Arc::new(Endpoint {
-                inputs: DiscoveryInputs::default(),
-                explicit: Ok(Some(Discovered {
-                    socket,
-                    instance: herdr_threads::node::NodeUuid::from_bytes([1; 16]),
-                })),
-                herdr_socket: dir.path().join("host.sock"),
-                intents: dir.path().join("graph/.graph-local/threads-intents"),
-                graph_root: dir.path().join("graph"),
-            });
-            crate::store::init::init_instance(&endpoint.graph_root).unwrap();
-            let root = endpoint.graph_root.clone();
-            // What a ThreadsReconnect needs: the calls lock exclusively, without waiting.
-            let reconnect_can_commit = move || {
-                use std::os::fd::AsRawFd;
-                let f = std::fs::OpenOptions::new()
-                    .create(true)
-                    .truncate(false)
-                    .read(true)
-                    .write(true)
-                    .open(root.join(".graph-local").join("threads-calls.lock"))
-                    .unwrap();
-                let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-                (rc == 0, std::io::Error::last_os_error().raw_os_error())
-            };
-            assert!(reconnect_can_commit().0, "idle: nothing holds the lock");
-            let lazy_map = Arc::new(LazyMap::new(endpoint));
-            let call = {
-                let lazy_map = lazy_map.clone();
-                tokio::spawn(async move { lazy_map.seat_for(&HerdrPaneId("w1:p1".into())).await })
-            };
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            assert!(
-                !call.is_finished(),
-                "the delegated call must still be in flight"
-            );
-            let (acquired, errno) = reconnect_can_commit();
-            assert!(
-                !acquired && errno == Some(libc::EWOULDBLOCK),
-                "a reconnect must not commit while a delegated call is in flight ({errno:?})"
-            );
-            call.abort();
-            let _ = call.await;
-            assert!(
-                reconnect_can_commit().0,
-                "the guard is released with the call"
-            );
-        }
-
-        #[tokio::test]
-        async fn cached_client_rediscovers_and_refuses_a_fresh_node_at_same_socket() {
-            use herdr_threads::daemon::paths::NodePaths;
-            use herdr_threads::node::NodeUuid;
-            let dir = tempfile::tempdir().unwrap();
-            let state = dir.path().join("state");
-            std::fs::create_dir_all(&state).unwrap();
-            let state = state.canonicalize().unwrap();
-            let paths = NodePaths::resolve(&state).unwrap();
-            paths.prepare_node_dir().unwrap();
-            let _socket = std::os::unix::net::UnixListener::bind(&paths.socket_path).unwrap();
-            let meta = std::fs::metadata(&paths.socket_path).unwrap();
-            let publish =
-                |node: NodeUuid| {
-                    std::fs::write(&paths.node_json_path, serde_json::to_vec(&json!({
-                    "format": 1, "node_uuid": node, "tag": "abc", "tag_k": 0, "created_at": 1
-                })).unwrap()).unwrap();
-                    std::fs::write(
-                        &paths.descriptor_path,
-                        serde_json::to_vec(&herdr_threads::daemon::ownership::EndpointDescriptor {
-                            software_version: "3.6.0".into(),
-                            protocol_version: herdr_threads::protocol::wire::PROTOCOL_VERSION,
-                            node_uuid: node,
-                            boot_id: uuid::Uuid::new_v4(),
-                            endpoint: paths.socket_path.clone(),
-                            pid: std::process::id(),
-                            socket_device: meta.dev(),
-                            socket_inode: meta.ino(),
-                        })
-                        .unwrap(),
-                    )
-                    .unwrap();
-                };
-            publish(NodeUuid::from_bytes([1; 16]));
-            for path in [
-                &paths.node_json_path,
-                &paths.descriptor_path,
-                &paths.socket_path,
-            ] {
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
-            }
-            let endpoint = Arc::new(Endpoint {
-                inputs: DiscoveryInputs {
-                    env_state_dir: Some(state),
-                    ..Default::default()
-                },
-                explicit: Ok(None),
-                herdr_socket: dir.path().join("host.sock"),
-                intents: dir.path().join("graph/.graph-local/threads-intents"),
-                graph_root: dir.path().join("graph"),
-            });
-            crate::store::init::init_instance(&endpoint.graph_root).unwrap();
-            let ctx = DaemonCtx {
-                paths: crate::config::InstancePaths::new(&endpoint.graph_root),
-                herdr_socket: endpoint.herdr_socket.clone(),
-                started_at: chrono::Utc::now(),
-                claude_root: dir.path().join("claude"),
-            };
-            let _assembled = production_threads(&ctx, endpoint.inputs.clone());
-            assert!(
-                crate::threads::namespace::binding_path(&endpoint.intents).exists(),
-                "production assembly binds the fresh graph before any first mutation or external call"
-            );
-            let lazy = LazyThreads::new(endpoint.clone());
-            // A valid unresolved A envelope is loaded into the first client's pending list.
-            use sha2::{Digest, Sha256};
-            let old_journal =
-                herdr_threads::client::service::ServiceIntentJournal::open(&endpoint.intents)
-                    .unwrap();
-            let pending_path = endpoint
-                .intents
-                .join(format!("{:x}.intent", Sha256::digest(b"oldpending")));
-            let pending_bytes = serde_json::to_vec(&json!({
-                "author":"graph", "request": {
-                    "version":herdr_threads::protocol::wire::PROTOCOL_VERSION,
-                    "request_id":"oldpending", "expected_instance":NodeUuid::from_bytes([1;16]).to_string(),
-                    "service":{"kind":"operation","args":{"kind":"ensure_thread","args":{
-                        "thread":"old-channel", "topic":"old", "goal":"old", "operation":"oldpending"
-                    }}}
-                }
-            })).unwrap();
-            std::fs::write(&pending_path, &pending_bytes).unwrap();
-            assert_eq!(old_journal.pending().unwrap().len(), 1);
-            let first = lazy.get().unwrap();
-            assert!(Arc::ptr_eq(&first, &lazy.get().unwrap()));
-            let binding =
-                std::fs::read(crate::threads::namespace::binding_path(&endpoint.intents)).unwrap();
-            let lazy_map = LazyMap::new(endpoint.clone());
-            let found = endpoint.locate().unwrap();
-            *lazy_map.inner.lock().unwrap() = Some((
-                found.clone(),
-                Arc::new(ThreadsSeatMap::new(
-                    found.socket,
-                    found.instance,
-                    Arc::new(herdr_threads::app::SystemClock::new()),
-                    herdr_threads::protocol::ids::HostLocator::parse("/host.sock").unwrap(),
-                )),
-            ));
-            publish(NodeUuid::from_bytes([2; 16]));
-            // A namespace-bind refusal is graph-local: retryable, never a definitive threads answer.
-            assert!(matches!(lazy.get(), Err(ThreadsError::Disconnected(_))));
-            assert!(matches!(
-                lazy_map.seat_for(&HerdrPaneId("w1:p1".into())).await,
-                Err(ThreadsError::Disconnected(_))
-            ));
-            assert_eq!(
-                std::fs::read(crate::threads::namespace::binding_path(&endpoint.intents)).unwrap(),
-                binding
-            );
-            let transition = |from: NodeUuid, to: NodeUuid, previous: &str, epoch: &str| {
-                let repo = git2::Repository::open(&endpoint.graph_root).unwrap();
-                let parent = repo.head().unwrap().peel_to_commit().unwrap();
-                let marker = crate::threads::namespace::Transition {
-                    version: 1,
-                    node: to,
-                    from: from.to_string(),
-                    previous_epoch: previous.into(),
-                    epoch: epoch.into(),
-                    base_head: parent.id().to_string(),
-                    op: epoch.into(),
-                };
-                let blob = repo.blob(&serde_json::to_vec(&marker).unwrap()).unwrap();
-                let mut builder = repo.treebuilder(Some(&parent.tree().unwrap())).unwrap();
-                builder
-                    .insert(crate::threads::namespace::MARKER, blob, 0o100644)
-                    .unwrap();
-                let tree = repo.find_tree(builder.write().unwrap()).unwrap();
-                let sig = git2::Signature::now("test", "test@example.invalid").unwrap();
-                repo.commit(Some("HEAD"), &sig, &sig, epoch, &tree, &[&parent])
-                    .unwrap();
-            };
-            let a = NodeUuid::from_bytes([1; 16]);
-            let b = NodeUuid::from_bytes([2; 16]);
-            transition(a, b, "", "epoch_b");
-            // Mapping publishes B before its query waits on this fixture's idle socket.
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(1),
-                crate::threads::namespace::EXPECTED_EPOCH.scope(
-                    "epoch_b".into(),
-                    lazy_map.seat_for(&HerdrPaneId("w1:p1".into())),
-                ),
-            )
-            .await;
-            assert_eq!(
-                crate::threads::namespace::bound(&endpoint.intents).unwrap(),
-                Some(b)
-            );
-            transition(b, a, "epoch_b", "epoch_a_return");
-            publish(a);
-            let returned = lazy.get().unwrap();
-            assert!(
-                !Arc::ptr_eq(&first, &returned),
-                "returning to A must not reuse its retired journal/client"
-            );
-            assert!(Arc::ptr_eq(&returned, &lazy.get().unwrap()));
-            assert_eq!(std::fs::read(pending_path).unwrap(), pending_bytes);
-            assert_eq!(old_journal.pending().unwrap().len(), 1);
-            let current_dir =
-                crate::threads::namespace::intent_dir(&endpoint.intents, &endpoint.graph_root)
-                    .unwrap();
-            assert!(
-                herdr_threads::client::service::ServiceIntentJournal::open(current_dir)
-                    .unwrap()
-                    .pending()
-                    .unwrap()
-                    .is_empty()
-            );
-        }
-
-        // --- graph-local failures on the restore path are retryable (hg-lnw.24) ---
-
-        const NODE_A: [u8; 16] = [1; 16];
-        const NODE_B: [u8; 16] = [2; 16];
-
-        /// An endpoint on `dir/graph` with the given explicit config; no service listens at any socket.
-        fn local_endpoint(
-            dir: &std::path::Path,
-            explicit: Result<Option<Discovered>, String>,
-            herdr_socket: PathBuf,
-        ) -> Arc<Endpoint> {
-            Arc::new(Endpoint {
-                inputs: DiscoveryInputs::default(),
-                explicit,
-                herdr_socket,
-                intents: dir.join("graph/.graph-local/threads-intents"),
-                graph_root: dir.join("graph"),
-            })
-        }
-
-        fn explicit(dir: &std::path::Path, node: [u8; 16]) -> Result<Option<Discovered>, String> {
-            Ok(Some(Discovered {
-                socket: dir.join("nobody-listens.sock"),
-                instance: herdr_threads::node::NodeUuid::from_bytes(node),
-            }))
-        }
-
-        /// Commit a namespace marker naming `node` (reached from `legacy`) under `epoch` on main.
-        fn commit_marker(root: &std::path::Path, node: [u8; 16], epoch: &str) {
-            let repo = git2::Repository::open(root).unwrap();
-            let parent = repo.head().unwrap().peel_to_commit().unwrap();
-            let marker = crate::threads::namespace::Transition {
-                version: 1,
-                node: herdr_threads::node::NodeUuid::from_bytes(node),
-                from: "legacy".into(),
-                previous_epoch: String::new(),
-                epoch: epoch.into(),
-                base_head: parent.id().to_string(),
-                op: epoch.into(),
-            };
-            let blob = repo.blob(&serde_json::to_vec(&marker).unwrap()).unwrap();
-            let mut builder = repo.treebuilder(Some(&parent.tree().unwrap())).unwrap();
-            builder
-                .insert(crate::threads::namespace::MARKER, blob, 0o100644)
-                .unwrap();
-            let tree = repo.find_tree(builder.write().unwrap()).unwrap();
-            let sig = git2::Signature::now("test", "test@example.invalid").unwrap();
-            repo.commit(Some("HEAD"), &sig, &sig, epoch, &tree, &[&parent])
-                .unwrap();
-        }
-
-        /// Both restore calls through the production port, under `epoch` when given: each must come back as the
-        /// retryable `Unreachable` refusal, so the executor retries it in the same incarnation.
-        async fn assert_restores_retryable(endpoint: &Arc<Endpoint>, epoch: Option<&str>) {
-            let lazy = LazyThreads::new(endpoint.clone());
-            let seat = ThreadsSeatRef("seat-a".into());
-            let pane = HerdrPaneId("w1:p1".into());
-            let calls = async {
-                (
-                    lazy.resurrect_seat(&seat, &pane, None, &OpKey("resurrect:o".into()))
-                        .await,
-                    lazy.rebind_held_seat(&seat, &pane, &OpKey("rebind:o".into()))
-                        .await,
-                )
-            };
-            let (resurrect, rebind) = match epoch {
-                Some(e) => {
-                    crate::threads::namespace::EXPECTED_EPOCH
-                        .scope(e.into(), calls)
-                        .await
-                }
-                None => calls.await,
-            };
-            let want = SeatRestoreOutcome::refused(SeatRestoreRefusal::Unreachable);
-            assert_eq!(resurrect, want, "resurrect_seat");
-            assert_eq!(rebind, want, "rebind_held_seat");
-        }
-
-        fn local_message<T>(r: Result<T, ThreadsError>) -> String {
-            match r {
-                Err(ThreadsError::Disconnected(m)) => {
-                    assert!(m.starts_with("graph-local: "), "{m}");
-                    m
-                }
-                Err(other) => panic!("expected a graph-local Disconnected, got {other:?}"),
-                Ok(_) => panic!("expected a graph-local Disconnected, got Ok"),
-            }
-        }
-
-        #[tokio::test]
-        async fn stale_snapshot_guard_is_a_retryable_restore_refusal() {
-            let dir = tempfile::tempdir().unwrap();
-            let endpoint = local_endpoint(
-                dir.path(),
-                explicit(dir.path(), NODE_A),
-                dir.path().join("host.sock"),
-            );
-            crate::store::init::init_instance(&endpoint.graph_root).unwrap();
-            commit_marker(&endpoint.graph_root, NODE_A, "epoch_a");
-            // Outside the committed epoch's scope: the call snapshot is stale.
-            let m = local_message(endpoint.guard().await);
-            assert!(m.contains("stale external call snapshot"), "{m}");
-            assert_restores_retryable(&endpoint, None).await;
-            assert_restores_retryable(&endpoint, Some("epoch_old")).await;
-        }
-
-        #[tokio::test]
-        async fn namespace_bind_mismatch_is_a_retryable_restore_refusal() {
-            let dir = tempfile::tempdir().unwrap();
-            let endpoint = local_endpoint(
-                dir.path(),
-                explicit(dir.path(), NODE_B),
-                dir.path().join("host.sock"),
-            );
-            crate::store::init::init_instance(&endpoint.graph_root).unwrap();
-            commit_marker(&endpoint.graph_root, NODE_A, "epoch_a");
-            // The guard passes under the committed epoch; the discovered node is not the committed one.
-            let m = crate::threads::namespace::EXPECTED_EPOCH
-                .scope("epoch_a".into(), async { local_message(endpoint.locate()) })
-                .await;
-            assert!(m.contains("committed node"), "{m}");
-            assert_restores_retryable(&endpoint, Some("epoch_a")).await;
-        }
-
-        #[tokio::test]
-        async fn lazy_host_claim_failure_is_a_retryable_restore_refusal() {
-            let dir = tempfile::tempdir().unwrap();
-            let endpoint = local_endpoint(
-                dir.path(),
-                explicit(dir.path(), NODE_A),
-                dir.path().join("no-such-dir/host.sock"),
-            );
-            crate::store::init::init_instance(&endpoint.graph_root).unwrap();
-            endpoint.locate().unwrap();
-            let m = local_message(endpoint.host());
-            assert!(m.contains("host claim"), "{m}");
-            let lazy = LazyThreads::new(endpoint.clone());
-            assert!(local_message(lazy.get()).contains("host claim"));
-            assert_restores_retryable(&endpoint, None).await;
-        }
-
-        #[tokio::test]
-        async fn broken_graph_repo_intent_dir_is_a_retryable_restore_refusal() {
-            let dir = tempfile::tempdir().unwrap();
-            let endpoint = local_endpoint(
-                dir.path(),
-                explicit(dir.path(), NODE_A),
-                dir.path().join("host.sock"),
-            );
-            // A `.git` that is no repository: the committed namespace (read by the guard, the bind and the
-            // intent dir alike) cannot be read.
-            std::fs::create_dir_all(endpoint.graph_root.join(".git")).unwrap();
-            assert!(
-                crate::threads::namespace::intent_dir(&endpoint.intents, &endpoint.graph_root)
-                    .is_err()
-            );
-            local_message(LazyThreads::new(endpoint.clone()).get());
-            assert_restores_retryable(&endpoint, None).await;
-        }
-
-        #[tokio::test]
-        async fn explicit_config_error_is_a_retryable_restore_refusal() {
-            let dir = tempfile::tempdir().unwrap();
-            let endpoint = local_endpoint(
-                dir.path(),
-                Err("HERDR_GRAPH_THREADS_SOCKET and HERDR_GRAPH_THREADS_INSTANCE must be configured together".into()),
-                dir.path().join("host.sock"),
-            );
-            crate::store::init::init_instance(&endpoint.graph_root).unwrap();
-            let m = local_message(endpoint.locate());
-            assert!(m.contains("configured together"), "{m}");
-            assert_restores_retryable(&endpoint, None).await;
-        }
-    }
-}
-
-/// `HG_TEST_FAKE_SERVICES=1` (feature `test-support`): FakeHerdr whose state survives a daemon restart,
-/// FakeThreads, FakePaneSeatMap and the system clock.
-#[cfg(feature = "test-support")]
-mod fakes {
-    use super::*;
-    use crate::herdr::FakeHerdr;
-    use crate::model::harness::StartOutcome;
-    use crate::model::{HerdrPaneId, HerdrTabId, HerdrWorkspaceId};
-    use crate::ports::herdr::*;
-    use serde::{Deserialize, Serialize};
-
-    /// One mutating Herdr call that succeeded, in order. The log is `.graph-local/fake-herdr.json`; replaying
-    /// it against a fresh `FakeHerdr` (ids are counters) rebuilds the state a restarted daemon finds.
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    #[serde(tag = "op", rename_all = "snake_case")]
-    pub enum Logged {
-        CreateWorkspace {
-            label: String,
-            cwd: PathBuf,
-            env: Vec<(String, String)>,
-        },
-        CreateTab {
-            workspace: HerdrWorkspaceId,
-            label: String,
-            cwd: PathBuf,
-            env: Vec<(String, String)>,
-        },
-        SplitPane {
-            target: HerdrPaneId,
-            down: bool,
-            cwd: PathBuf,
-            env: Vec<(String, String)>,
-        },
-        RenameWorkspace {
-            id: HerdrWorkspaceId,
-            label: String,
-        },
-        RenameTab {
-            id: HerdrTabId,
-            label: String,
-        },
-        RenamePane {
-            id: HerdrPaneId,
-            label: String,
-        },
-        CloseWorkspace {
-            id: HerdrWorkspaceId,
-        },
-        CloseTab {
-            id: HerdrTabId,
-        },
-        ClosePane {
-            id: HerdrPaneId,
-        },
-        PaneMetadata {
-            id: HerdrPaneId,
-            key: String,
-            value: String,
-        },
-        WorkspaceMetadata {
-            id: HerdrWorkspaceId,
-            key: String,
-            value: String,
-        },
-        StartAgent {
-            pane: HerdrPaneId,
-            kind: String,
-            args: Vec<String>,
-            #[serde(default)]
-            env: Vec<(String, String)>,
-        },
-    }
-
-    pub struct PersistentFakeHerdr {
-        inner: Arc<FakeHerdr>,
-        path: PathBuf,
-        log: Mutex<Vec<Logged>>,
-        replayed: tokio::sync::OnceCell<()>,
-    }
-
-    impl PersistentFakeHerdr {
-        pub fn open(path: PathBuf) -> Self {
-            let log = std::fs::read(&path)
-                .ok()
-                .and_then(|b| serde_json::from_slice(&b).ok())
-                .unwrap_or_default();
-            Self {
-                inner: FakeHerdr::new(),
-                path,
-                log: Mutex::new(log),
-                replayed: tokio::sync::OnceCell::new(),
-            }
-        }
-
-        async fn replay(&self) {
-            self.replayed
-                .get_or_init(|| async {
-                    let entries = self.log.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    for e in entries {
-                        if let Err(err) = self.apply(&e).await {
-                            eprintln!(
-                                "herdr-graph daemon: fake herdr replay of {e:?} failed: {err}"
-                            );
-                        }
-                    }
-                })
-                .await;
-        }
-
-        async fn apply(&self, e: &Logged) -> Result<(), HerdrError> {
-            let h = &self.inner;
-            match e.clone() {
-                Logged::CreateWorkspace { label, cwd, env } => h
-                    .create_workspace(CreateWorkspace { label, cwd, env })
-                    .await
-                    .map(drop),
-                Logged::CreateTab {
-                    workspace,
-                    label,
-                    cwd,
-                    env,
-                } => h
-                    .create_tab(CreateTab {
-                        workspace,
-                        label,
-                        cwd,
-                        env,
-                    })
-                    .await
-                    .map(drop),
-                Logged::SplitPane {
-                    target,
-                    down,
-                    cwd,
-                    env,
-                } => {
-                    let direction = if down {
-                        SplitDirection::Down
-                    } else {
-                        SplitDirection::Right
-                    };
-                    h.split_pane(SplitPane {
-                        target,
-                        direction,
-                        cwd,
-                        env,
-                    })
-                    .await
-                    .map(drop)
-                }
-                Logged::RenameWorkspace { id, label } => h.rename_workspace(&id, &label).await,
-                Logged::RenameTab { id, label } => h.rename_tab(&id, &label).await,
-                Logged::RenamePane { id, label } => h.rename_pane(&id, &label).await,
-                Logged::CloseWorkspace { id } => h.close_workspace(&id).await,
-                Logged::CloseTab { id } => h.close_tab(&id).await,
-                Logged::ClosePane { id } => h.close_pane(&id).await,
-                Logged::PaneMetadata { id, key, value } => {
-                    h.report_pane_metadata(&id, &key, &value).await
-                }
-                Logged::WorkspaceMetadata { id, key, value } => {
-                    h.report_workspace_metadata(&id, &key, &value).await
-                }
-                Logged::StartAgent {
-                    pane,
-                    kind,
-                    args,
-                    env,
-                } => h
-                    .start_agent(StartAgent {
-                        pane,
-                        kind,
-                        args,
-                        env,
-                    })
-                    .await
-                    .map(drop),
-            }
-        }
-
-        /// Record a call that succeeded; the file is written before the caller sees the result, so a crash
-        /// right after the call still leaves it on disk.
-        fn record<T>(&self, entry: Logged, result: Result<T, HerdrError>) -> Result<T, HerdrError> {
-            if result.is_ok() {
-                let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
-                log.push(entry);
-                if let Ok(bytes) = serde_json::to_vec_pretty(&*log) {
-                    let tmp = self.path.with_extension("json.tmp");
-                    if std::fs::write(&tmp, bytes).is_ok() {
-                        let _ = std::fs::rename(&tmp, &self.path);
-                    }
-                }
-            }
-            result
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl HerdrApi for PersistentFakeHerdr {
-        async fn snapshot(&self) -> Result<HerdrSnapshot, HerdrError> {
-            self.replay().await;
-            self.inner.snapshot().await
-        }
-        async fn subscribe(&self) -> Result<HerdrEventStream, HerdrError> {
-            self.replay().await;
-            self.inner.subscribe().await
-        }
-        async fn create_workspace(&self, req: CreateWorkspace) -> Result<Created, HerdrError> {
-            self.replay().await;
-            let e = Logged::CreateWorkspace {
-                label: req.label.clone(),
-                cwd: req.cwd.clone(),
-                env: req.env.clone(),
-            };
-            self.record(e, self.inner.create_workspace(req).await)
-        }
-        async fn rename_workspace(
-            &self,
-            id: &HerdrWorkspaceId,
-            label: &str,
-        ) -> Result<(), HerdrError> {
-            self.replay().await;
-            self.record(
-                Logged::RenameWorkspace {
-                    id: id.clone(),
-                    label: label.into(),
-                },
-                self.inner.rename_workspace(id, label).await,
-            )
-        }
-        async fn close_workspace(&self, id: &HerdrWorkspaceId) -> Result<(), HerdrError> {
-            self.replay().await;
-            self.record(
-                Logged::CloseWorkspace { id: id.clone() },
-                self.inner.close_workspace(id).await,
-            )
-        }
-        async fn create_tab(&self, req: CreateTab) -> Result<Created, HerdrError> {
-            self.replay().await;
-            let e = Logged::CreateTab {
-                workspace: req.workspace.clone(),
-                label: req.label.clone(),
-                cwd: req.cwd.clone(),
-                env: req.env.clone(),
-            };
-            self.record(e, self.inner.create_tab(req).await)
-        }
-        async fn rename_tab(&self, id: &HerdrTabId, label: &str) -> Result<(), HerdrError> {
-            self.replay().await;
-            self.record(
-                Logged::RenameTab {
-                    id: id.clone(),
-                    label: label.into(),
-                },
-                self.inner.rename_tab(id, label).await,
-            )
-        }
-        async fn close_tab(&self, id: &HerdrTabId) -> Result<(), HerdrError> {
-            self.replay().await;
-            self.record(
-                Logged::CloseTab { id: id.clone() },
-                self.inner.close_tab(id).await,
-            )
-        }
-        async fn split_pane(&self, req: SplitPane) -> Result<Created, HerdrError> {
-            self.replay().await;
-            let e = Logged::SplitPane {
-                target: req.target.clone(),
-                down: req.direction == SplitDirection::Down,
-                cwd: req.cwd.clone(),
-                env: req.env.clone(),
-            };
-            self.record(e, self.inner.split_pane(req).await)
-        }
-        async fn rename_pane(&self, id: &HerdrPaneId, label: &str) -> Result<(), HerdrError> {
-            self.replay().await;
-            self.record(
-                Logged::RenamePane {
-                    id: id.clone(),
-                    label: label.into(),
-                },
-                self.inner.rename_pane(id, label).await,
-            )
-        }
-        async fn close_pane(&self, id: &HerdrPaneId) -> Result<(), HerdrError> {
-            self.replay().await;
-            self.record(
-                Logged::ClosePane { id: id.clone() },
-                self.inner.close_pane(id).await,
-            )
-        }
-        async fn report_pane_metadata(
-            &self,
-            id: &HerdrPaneId,
-            key: &str,
-            value: &str,
-        ) -> Result<(), HerdrError> {
-            self.replay().await;
-            let e = Logged::PaneMetadata {
-                id: id.clone(),
-                key: key.into(),
-                value: value.into(),
-            };
-            self.record(e, self.inner.report_pane_metadata(id, key, value).await)
-        }
-        async fn report_workspace_metadata(
-            &self,
-            id: &HerdrWorkspaceId,
-            key: &str,
-            value: &str,
-        ) -> Result<(), HerdrError> {
-            self.replay().await;
-            let e = Logged::WorkspaceMetadata {
-                id: id.clone(),
-                key: key.into(),
-                value: value.into(),
-            };
-            self.record(
-                e,
-                self.inner.report_workspace_metadata(id, key, value).await,
-            )
-        }
-        async fn start_agent(&self, req: StartAgent) -> Result<StartOutcome, HerdrError> {
-            self.replay().await;
-            let e = Logged::StartAgent {
-                pane: req.pane.clone(),
-                kind: req.kind.clone(),
-                args: req.args.clone(),
-                env: req.env.clone(),
-            };
-            self.record(e, self.inner.start_agent(req).await)
-        }
-        async fn agent(&self, pane: &HerdrPaneId) -> Result<Option<AgentInfo>, HerdrError> {
-            self.replay().await;
-            self.inner.agent(pane).await
-        }
-        async fn process_info(&self, pane: &HerdrPaneId) -> Result<ProcessInfo, HerdrError> {
-            self.replay().await;
-            self.inner.process_info(pane).await
-        }
-        async fn send_keys(&self, pane: &HerdrPaneId, keys: &[KeyInput]) -> Result<(), HerdrError> {
-            self.replay().await;
-            self.inner.send_keys(pane, keys).await
-        }
-    }
-
-    pub fn services(ctx: &DaemonCtx) -> Services {
-        Services::new(
-            Arc::new(PersistentFakeHerdr::open(
-                ctx.paths.local.join("fake-herdr.json"),
-            )),
-            Arc::new(crate::threads::FakeThreads::new()),
-            Arc::new(crate::threads::FakePaneSeatMap::new()),
-            Arc::new(SystemClock),
-        )
     }
 }

@@ -20,6 +20,20 @@ pub struct CallerInfo {
     pub herdr_socket: Option<PathBuf>,
 }
 
+impl CallerInfo {
+    pub fn from_env(env: &crate::config::Env) -> Self {
+        use std::io::IsTerminal;
+        Self {
+            pane_id: env.pane_id.clone(),
+            graph_clone: env.graph_clone.clone(),
+            graph_seat: env.graph_seat.clone(),
+            cwd: std::env::current_dir().ok(),
+            tty: std::io::stdin().is_terminal(),
+            herdr_socket: env.herdr_socket.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CommandCtx {
     pub request_id: String,

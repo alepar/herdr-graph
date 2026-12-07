@@ -6,7 +6,7 @@ use crate::ipc::{
     write_frame_async,
 };
 use crate::model::Timestamp;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{UnixListener, UnixStream};
@@ -183,17 +183,33 @@ async fn dispatch(
         }
         "status" => {
             let uptime = (chrono::Utc::now() - b.started_at).num_seconds().max(0);
+            let (state, reg) = {
+                let guard = gate.0.borrow();
+                let state = match &*guard {
+                    GateState::Starting => DaemonPhase::Starting,
+                    GateState::Ready(_) => DaemonPhase::Ready,
+                    GateState::Failed(_) => DaemonPhase::Failed,
+                };
+                let reg = match &*guard {
+                    GateState::Ready(reg) => Some(reg.clone()),
+                    _ => None,
+                };
+                (state, reg)
+            };
+            let components = match reg {
+                Some(reg) => tokio::task::spawn_blocking(move || reg.status_components())
+                    .await
+                    .unwrap_or_default(),
+                None => serde_json::Map::new(),
+            };
             return IpcResult::Ok {
                 value: serde_json::json!({
                     "pid": std::process::id(),
                     "instance": b.instance,
                     "herdr_socket": b.herdr_socket,
                     "uptime_secs": uptime,
-                    "state": gate.phase(),
-                    "components": match &*gate.0.borrow() {
-                        GateState::Ready(reg) => reg.status_components(),
-                        _ => serde_json::Map::new(),
-                    },
+                    "state": state,
+                    "components": components,
                 }),
             };
         }
@@ -227,6 +243,7 @@ async fn dispatch(
         kind,
         req.command.args,
         Some(deadline),
+        Some(&b.herdr_socket),
     )
     .await
 }
@@ -238,16 +255,18 @@ pub async fn dispatch_registered(
     kind: &str,
     args: serde_json::Value,
 ) -> IpcResult {
-    dispatch_registered_within(registry, request_id, kind, args, None).await
+    dispatch_registered_within(registry, request_id, kind, args, None, None).await
 }
 
-/// `dispatch_registered` with the request's deadline in scope for the handler (none: an internal caller).
+/// `dispatch_registered` with the request's deadline in scope for the handler (none: an internal caller)
+/// and optional Herdr socket verification against `_caller.herdr_socket`.
 async fn dispatch_registered_within(
     registry: &Registry,
     request_id: String,
     kind: &str,
     mut args: serde_json::Value,
     deadline: Option<tokio::time::Instant>,
+    expected_herdr_socket: Option<&Path>,
 ) -> IpcResult {
     let Some(handler) = registry.handler(kind) else {
         return err(
@@ -262,6 +281,18 @@ async fn dispatch_registered_within(
             Err(e) => return err(IpcErrorCode::BadRequest, format!("malformed _caller: {e}")),
         },
     };
+    if let (Some(expected), Some(mine)) = (expected_herdr_socket, &caller.herdr_socket)
+        && mine != expected
+    {
+        return err(
+            IpcErrorCode::Unavailable,
+            format!(
+                "daemon for this instance is attached to Herdr socket {}; this pane uses {}",
+                expected.display(),
+                mine.display()
+            ),
+        );
+    }
     let cx = CommandCtx { request_id, caller };
     let outcome = match deadline {
         Some(deadline) => budget::within(deadline, handler.call(cx, args)).await,
@@ -636,5 +667,49 @@ mod tests {
         let resp = roundtrip(&mut s, request(IPC_VERSION, "sd", "shutdown", json!({}))).await;
         assert!(matches!(resp.result, IpcResult::Ok { .. }), "{resp:?}");
         assert!(*h.tx.borrow());
+    }
+
+    #[tokio::test]
+    async fn mismatched_herdr_socket_returns_unavailable() {
+        let h = start(echo_registry()).await;
+        let mut s = UnixStream::connect(&h.sock).await.unwrap();
+        let bad_caller = CallerInfo {
+            herdr_socket: Some("/other-herdr".into()),
+            ..Default::default()
+        };
+        let resp = roundtrip(
+            &mut s,
+            request(
+                IPC_VERSION,
+                "r1",
+                "test.echo",
+                json!({"_caller": bad_caller}),
+            ),
+        )
+        .await;
+        let IpcResult::Error { code, message } = resp.result else {
+            panic!("{resp:?}")
+        };
+        assert_eq!(code, IpcErrorCode::Unavailable);
+        assert!(
+            message.contains("/herdr") && message.contains("/other-herdr"),
+            "{message}"
+        );
+        // Matching socket succeeds.
+        let good_caller = CallerInfo {
+            herdr_socket: Some("/herdr".into()),
+            ..Default::default()
+        };
+        let resp = roundtrip(
+            &mut s,
+            request(
+                IPC_VERSION,
+                "r2",
+                "test.echo",
+                json!({"_caller": good_caller}),
+            ),
+        )
+        .await;
+        assert!(matches!(resp.result, IpcResult::Ok { .. }), "{resp:?}");
     }
 }

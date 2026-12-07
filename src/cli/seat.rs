@@ -11,7 +11,7 @@ use crate::bootstrap::resolve::{Resolution, resolve_caller};
 use crate::bootstrap::{render_seat, wants_seat_prompt};
 use crate::cli::daemon_error::{Outcome, classify};
 use crate::config::{Env, plugin_config_dir_via_herdr};
-use crate::daemon::client::{CallMode, ClientError, call_daemon, caller_info_from_env};
+use crate::daemon::client::{CallMode, ClientError, call_daemon};
 use crate::daemon::registry::CallerInfo;
 use crate::inspect::loaded::{self, InjectionSource};
 use crate::model::launch::ENV_GRAPH;
@@ -232,7 +232,7 @@ pub fn payload_session_id(payload: &[u8]) -> Option<String> {
 /// seat's stack does not resolve (spec §4.4).
 fn print_instructions() -> ExitCode {
     let env = Env::from_process();
-    let caller = caller_info_from_env();
+    let caller = CallerInfo::from_env(&env);
     match with_head(&env, |t, at| instructions_text(t, at, &caller)) {
         Some(Ok(Some(text))) => {
             print!("{text}");
@@ -263,7 +263,7 @@ fn print_instructions() -> ExitCode {
 fn hook_prompt(codex: bool, stdin_payload: bool) {
     use std::io::Write;
     let env = Env::from_process();
-    let caller = caller_info_from_env();
+    let caller = CallerInfo::from_env(&env);
     let graph = std::env::var(ENV_GRAPH).ok();
     let rendered = with_head_at(&env, |root, t, at| {
         (

@@ -6,9 +6,8 @@
 //! binding up); when neither is set it does nothing. It must never fail the hook: every error prints to
 //! stderr and the exit status stays 0.
 use crate::config::Env;
-use crate::daemon::client::{
-    CallMode, ClientError, call_daemon_with_timeout, caller_info_from_env,
-};
+use crate::daemon::client::{CallMode, ClientError, call_daemon_with_timeout};
+use crate::daemon::registry::CallerInfo;
 use crate::transcripts::capture::{SpooledReport, parse_claude_hook, report_args, spool_report};
 use clap::Subcommand;
 use std::io::Read;
@@ -72,7 +71,7 @@ fn report(from_hook: &str) -> anyhow::Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("no instance to spool into ({e})"))?;
             let spooled = SpooledReport {
                 version: 1,
-                caller: caller_info_from_env(),
+                caller: CallerInfo::from_env(&env),
                 args,
                 spooled_at: chrono::Utc::now(),
             };

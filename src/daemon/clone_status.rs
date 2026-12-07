@@ -21,6 +21,10 @@ pub fn clone_status(tree: &dyn TreeRead) -> serde_json::Value {
         .into_iter()
         .map(|(_, c)| c)
         .collect();
+    clone_status_from_slice(&all)
+}
+
+fn clone_status_from_slice(all: &[CloneRecord]) -> serde_json::Value {
     let retired_unpurged: Vec<_> = all
         .iter()
         .filter(|c| c.lifecycle == CloneLifecycle::Retired && !c.is_tombstone())
@@ -33,7 +37,7 @@ pub fn clone_status(tree: &dyn TreeRead) -> serde_json::Value {
             })
         })
         .collect();
-    json!({ "retired_unpurged": retired_unpurged, "key_conflicts": key_conflicts(&all) })
+    json!({ "retired_unpurged": retired_unpurged, "key_conflicts": key_conflicts(all) })
 }
 
 /// One row per non-tombstone clone whose committed seat fact is `KeyConflict` (spec §14.9): threads holds the
@@ -75,7 +79,7 @@ pub fn operator_rebind_remedy(seat: &str, pane: &str) -> String {
 /// not depend on what the rebind did: refused (reason recorded), errored or never attempted. The row clears when
 /// the fact reads anything else.
 fn restart_held(
-    clones: &[CloneRecord],
+    clones: &[&CloneRecord],
     journal: &Journal,
     now: Timestamp,
 ) -> Vec<serde_json::Value> {
@@ -137,11 +141,14 @@ pub fn clone_status_at(
     journal: &Journal,
     now: Timestamp,
 ) -> serde_json::Value {
-    let mut v = clone_status(tree);
-    let clones: Vec<_> = layout::all_clones(tree)
+    let all: Vec<CloneRecord> = layout::all_clones(tree)
         .unwrap_or_default()
         .into_iter()
         .map(|(_, c)| c)
+        .collect();
+    let mut v = clone_status_from_slice(&all);
+    let clones: Vec<&CloneRecord> = all
+        .iter()
         .filter(|c| c.lifecycle == CloneLifecycle::Active)
         .collect();
     let meta = |key: String| -> Option<serde_json::Value> {

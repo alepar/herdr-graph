@@ -2,7 +2,7 @@
 //! The group and its args are registered here; `run()` is implemented by hg-blw.1 (`--live` and
 //! `--unmanaged` by hg-blw.6).
 use crate::cli::daemon_error;
-use crate::daemon::client::{CallMode, EXIT_NO_INSTANCE, call_daemon, instance_or_none};
+use crate::daemon::client::{CallMode, EXIT_NO_INSTANCE, instance_or_none};
 use crate::inspect::output::{Envelope, Format, emit, print};
 use crate::inspect::roster::{Roster, RosterQuery, build};
 use crate::inspect::scope::{AllowClone, Scope, ScopeArg};
@@ -70,9 +70,9 @@ fn live(cmd: &Commands) -> anyhow::Result<ExitCode> {
         ..
     } = cmd;
     let args = serde_json::json!({ "scope": scope, "all": all, "unmanaged": unmanaged });
-    let reply = match call_daemon("roster.live", args, CallMode::NoEnsure) {
+    let reply = match daemon_error::call("roster.live", args, CallMode::NoEnsure) {
         Ok(v) => v,
-        Err(e) => return Ok(daemon_error::report(e)),
+        Err(code) => return Ok(code),
     };
     let head = reply["head"]
         .as_str()
@@ -220,7 +220,10 @@ mod tests {
             crate::cli::ops::Commands::augment_subcommands,
             &["ops"],
         ));
-        assert!(missing.is_empty(), "arguments without a help line: {missing:?}");
+        assert!(
+            missing.is_empty(),
+            "arguments without a help line: {missing:?}"
+        );
     }
 
     #[test]

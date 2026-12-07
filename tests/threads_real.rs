@@ -837,9 +837,12 @@ impl Tier5 {
             env_state_dir: Some(daemon.state.clone()),
             ..Default::default()
         };
-        let (threads, map, view, _, _) =
-            herdr_graph::daemon::compose::production_ports(&ctx, inputs);
-        Self { threads, map, view }
+        let ports = herdr_graph::daemon::compose::production_ports(&ctx, inputs);
+        Self {
+            threads: ports.threads,
+            map: ports.pane_seat_map,
+            view: ports.seat_view,
+        }
     }
 
     async fn status(&self, seat: &ThreadsSeatRef) -> Option<SeatStatus> {

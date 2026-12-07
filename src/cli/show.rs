@@ -35,23 +35,25 @@ pub fn run(cmd: Commands) -> anyhow::Result<ExitCode> {
         store: &store,
         at: store.head()?,
     };
-    match cmd {
-        Commands::Show { target } => match read::show(&view, &root, &target) {
-            Ok(text) => print!("{}", ensure_newline(text)),
-            Err(e) => match exit_for(&e) {
-                Some((code, line)) => {
-                    eprintln!("{line}");
-                    return Ok(ExitCode::from(code));
-                }
-                None => return Err(e.into()),
-            },
-        },
-        Commands::List { kind } => {
-            for row in read::list(&view, &root, kind.as_deref())? {
+    let result: Result<(), ShowError> = match cmd {
+        Commands::Show { target } => {
+            read::show(&view, &root, &target).map(|text| print!("{}", ensure_newline(text)))
+        }
+        Commands::List { kind } => read::list(&view, &root, kind.as_deref()).map(|rows| {
+            for row in rows {
                 println!("{}", row.render());
             }
+        }),
+        Commands::Path { id } => read::path(&view, &root, &id).map(|p| println!("{}", p.display())),
+    };
+    if let Err(e) = result {
+        match exit_for(&e) {
+            Some((code, line)) => {
+                eprintln!("{line}");
+                return Ok(ExitCode::from(code));
+            }
+            None => return Err(e.into()),
         }
-        Commands::Path { id } => println!("{}", read::path(&view, &root, &id)?.display()),
     }
     Ok(ExitCode::SUCCESS)
 }

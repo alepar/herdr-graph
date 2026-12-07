@@ -58,6 +58,44 @@ pub enum Category {
 }
 
 impl RequestKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TeamspaceCreate => "teamspace_create",
+            Self::TeamspaceRename => "teamspace_rename",
+            Self::TeamspaceRetire => "teamspace_retire",
+            Self::TeamspaceResurrect => "teamspace_resurrect",
+            Self::TeamspaceAdopt => "teamspace_adopt",
+            Self::TeamspaceRelease => "teamspace_release",
+            Self::SeatCreate => "seat_create",
+            Self::SeatActivate => "seat_activate",
+            Self::SeatDeactivate => "seat_deactivate",
+            Self::SeatRename => "seat_rename",
+            Self::SeatRetire => "seat_retire",
+            Self::SeatResurrect => "seat_resurrect",
+            Self::SeatAdopt => "seat_adopt",
+            Self::SeatRelease => "seat_release",
+            Self::SeatOverride => "seat_override",
+            Self::ManagerEdit => "manager_edit",
+            Self::NodeManagerSet => "node_manager_set",
+            Self::CloneAdd => "clone_add",
+            Self::CloneRetire => "clone_retire",
+            Self::ClonePurge => "clone_purge",
+            Self::CloneRebind => "clone_rebind",
+            Self::ParticipationJoin => "participation_join",
+            Self::ParticipationLeave => "participation_leave",
+            Self::TemplateCreate => "template_create",
+            Self::TemplateEdit => "template_edit",
+            Self::TemplateCopy => "template_copy",
+            Self::ApplicationApply => "application_apply",
+            Self::ApplicationRetire => "application_retire",
+            Self::InstructionsEdit => "instructions_edit",
+            Self::ThreadsReconnect => "threads_reconnect",
+            Self::Undo => "undo",
+            Self::ContentWrite => "content_write",
+            Self::Observed => "observed",
+            Self::Bookkeeping => "bookkeeping",
+        }
+    }
     pub fn category(self) -> Category {
         match self {
             RequestKind::ContentWrite => Category::Content,

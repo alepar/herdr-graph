@@ -4,7 +4,7 @@
 //! through `cli::daemon_error`). `undo` on a terminal lists them, asks for a number, shows the concrete
 //! preview and asks `[y/n]`; there is no bypass. Without a terminal and without flags it prints the list and a hint.
 use crate::cli::daemon_error;
-use crate::daemon::client::{CallMode, call_daemon};
+use crate::daemon::client::{CALL_TIMEOUT, CallMode, connect_daemon};
 use crate::undo::candidates::DEFAULT_LIMIT;
 use clap::Subcommand;
 use serde_json::{Value, json};
@@ -31,12 +31,11 @@ pub fn run(cmd: Commands) -> anyhow::Result<ExitCode> {
 
 /// `{candidates, rendered}` from the daemon; a failure is reported through `cli::daemon_error`.
 fn candidates() -> Result<Value, ExitCode> {
-    call_daemon(
+    daemon_error::call(
         "undo.list",
         json!({ "limit": DEFAULT_LIMIT }),
         CallMode::NoEnsure,
     )
-    .map_err(daemon_error::report)
 }
 
 const UNDO_RELAY_HINT: &str = "to undo an action, run `herdr-graph undo` in a terminal, or `herdr-graph plan undo <act>` and relay the plan to the user";
@@ -97,13 +96,13 @@ fn interactive(cands: &[Value]) -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::from(1));
     };
     let act = pick["act"].as_str().unwrap_or_default().to_owned();
-    let plan = match call_daemon(
+    let plan = match daemon_error::call(
         "plan.create",
         json!({ "words": ["undo", act] }),
         CallMode::Ensure,
     ) {
         Ok(v) => v,
-        Err(e) => return Ok(daemon_error::report(e)),
+        Err(code) => return Ok(code),
     };
     print!("{}", plan["rendered"].as_str().unwrap_or_default());
     if plan["plan"]["repair_required"].is_string() {
@@ -119,21 +118,25 @@ fn interactive(cands: &[Value]) -> anyhow::Result<ExitCode> {
         println!("not applied");
         return Ok(ExitCode::SUCCESS);
     }
-    let admitted = match call_daemon(
+    let admitted = match daemon_error::call(
         "undo.apply",
         json!({ "plan": plan["plan_id"], "confirm": plan["hash"], "mode": "tty" }),
         CallMode::Ensure,
     ) {
         Ok(v) => v,
-        Err(e) => return Ok(daemon_error::report(e)),
+        Err(code) => return Ok(code),
     };
     // Printed before waiting: the undo may close the very pane this runs in.
     let op = admitted["op"].as_str().unwrap_or("<op>").to_owned();
     println!("op {op} admitted");
     std::io::stdout().flush()?;
+    let mut client = match connect_daemon(CallMode::NoEnsure, CALL_TIMEOUT) {
+        Ok(c) => c,
+        Err(e) => return Ok(daemon_error::report(e)),
+    };
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        let reply = match call_daemon("ops.get", json!({ "op": op }), CallMode::NoEnsure) {
+        let reply = match client.call("ops.get", json!({ "op": op })) {
             Ok(v) => v,
             Err(e) => return Ok(daemon_error::report(e)),
         };

@@ -12,10 +12,13 @@ pub mod clone_status;
 pub mod compose;
 pub mod doctor;
 pub mod ensure;
+#[cfg(feature = "test-support")]
+pub(crate) mod fakes;
 pub mod lock;
 pub mod registry;
 pub mod roster_live;
 pub mod server;
+pub(crate) mod threads_lazy;
 
 #[derive(Debug, Clone)]
 pub struct DaemonCtx {

@@ -1,6 +1,6 @@
 //! `doctor`: installation and instance diagnostics (spec §10).
-use super::client::{Client, hello};
-use crate::bootstrap::instructions::{listed_finding, seat_parts};
+use super::client::Client;
+use crate::bootstrap::instructions::{listed_finding, seat_specific_findings};
 use crate::bootstrap::setup_claude;
 use crate::config::{Env, InstancePaths, InstanceSource, plugin_config_dir_via_herdr, socket_path};
 use crate::journal::{Journal, OpRow};
@@ -8,13 +8,17 @@ use crate::model::CloneLifecycle;
 use crate::model::common::{Availability, Lifecycle};
 use crate::model::operation::OpState;
 use crate::model::request::RequestStatus;
-use crate::ports::store::Store;
+use crate::model::seat::SeatRecord;
+use crate::model::teamspace::TeamspaceRecord;
+use crate::ports::store::{ObjectLocation, Store, StoreError};
+use crate::store::GitStore;
 use crate::store::instruction_source::{self, InstructionScope};
 use crate::store::layout;
 use crate::store::tree::{CommitView, TreeRead};
 use crate::threads::discovery::{DiscoveryInputs, Source, resolve_state_dir};
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -124,10 +128,11 @@ fn threads_check(
     }
 }
 
-/// The `restart held` check: seats still held by threads after a Herdr restart (the `clones.restart_held` rows).
-/// A `[WARN]` per spec §4.5 naming each seat, its pane, why, and the operator remedy; `None` when no seat is held.
-fn restart_held_check(clones: Option<&Value>) -> Option<Check> {
-    let rows = clones?["restart_held"].as_array()?;
+/// The `restart held` / `resurrect held` check: clones whose seat is still held by threads (the `clones`
+/// status component's `restart_held` or `resurrect_held` rows). A `[WARN]` naming each seat, its pane,
+/// why, and the operator remedy; `None` when no seat is held.
+fn held_check(clones: Option<&Value>, key: &str, label: &str) -> Option<Check> {
+    let rows = clones?[key].as_array()?;
     if rows.is_empty() {
         return None;
     }
@@ -144,30 +149,7 @@ fn restart_held_check(clones: Option<&Value>) -> Option<Check> {
             )
         })
         .collect();
-    Some(warn_check("restart held", capped(&items)))
-}
-
-/// The `resurrect held` finding: clones whose seat threads refused to resurrect (the `clones` component's
-/// `resurrect_held` rows). None when there are none.
-fn resurrect_held_check(clones: Option<&Value>) -> Option<Check> {
-    let rows = clones?["resurrect_held"].as_array()?;
-    if rows.is_empty() {
-        return None;
-    }
-    let items: Vec<String> = rows
-        .iter()
-        .map(|r| {
-            format!(
-                "{} seat {} on pane {}: {}; {}",
-                r["name"].as_str().unwrap_or("?"),
-                r["seat"].as_str().unwrap_or("?"),
-                r["pane"].as_str().unwrap_or("?"),
-                r["reason"].as_str().unwrap_or("?"),
-                r["remedy"].as_str().unwrap_or("")
-            )
-        })
-        .collect();
-    Some(warn_check("resurrect held", capped(&items)))
+    Some(warn_check(label, capped(&items)))
 }
 
 const LIST_CAP: usize = 10;
@@ -208,18 +190,11 @@ fn failed_ops_check(rows: &[OpRow]) -> Check {
     let items: Vec<String> = rows
         .iter()
         .map(|r| {
-            let kind = serde_json::to_value(r.request.kind)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_owned));
             let reason = r
                 .rejection
                 .as_ref()
                 .map_or("no reason recorded", |x| x.reason.as_str());
-            format!(
-                "{} {}: {reason}",
-                r.op,
-                kind.unwrap_or_else(|| format!("{:?}", r.request.kind))
-            )
+            format!("{} {}: {reason}", r.op, r.request.kind.as_str())
         })
         .collect();
     check(
@@ -233,26 +208,45 @@ fn failed_ops_check(rows: &[OpRow]) -> Check {
     )
 }
 
+#[cfg(test)]
 fn unknown_objects_check(tree: &dyn TreeRead) -> Check {
+    let loaded = (|| -> Result<_, StoreError> {
+        Ok((layout::list_teamspaces(tree)?, layout::all_seats(tree)?))
+    })();
+    match loaded {
+        Ok((ts, seats)) => unknown_objects_check_with(tree, &ts, &seats),
+        Err(e) => check(
+            "unknown objects",
+            false,
+            format!("cannot read the graph: {e}"),
+        ),
+    }
+}
+
+fn unknown_objects_check_with(
+    tree: &dyn TreeRead,
+    teamspaces: &[(ObjectLocation, TeamspaceRecord)],
+    seats: &[(ObjectLocation, SeatRecord)],
+) -> Check {
     let mut names = Vec::new();
-    let read = (|| -> Result<(), crate::ports::store::StoreError> {
-        for (_, t) in layout::list_teamspaces(tree)? {
-            if t.lifecycle != Lifecycle::Retired && t.runtime.availability == Availability::Unknown
-            {
-                names.push(format!("teamspace {}", t.name));
-            }
+    for (_, t) in teamspaces {
+        if t.lifecycle != Lifecycle::Retired && t.runtime.availability == Availability::Unknown {
+            names.push(format!("teamspace {}", t.name));
         }
-        for (_, s) in layout::all_seats(tree)? {
-            if s.lifecycle != Lifecycle::Retired && s.runtime.availability == Availability::Unknown
-            {
-                names.push(format!("seat {}", s.name));
-            }
+    }
+    for (_, s) in seats {
+        if s.lifecycle != Lifecycle::Retired && s.runtime.availability == Availability::Unknown {
+            names.push(format!("seat {}", s.name));
         }
-        for (_, c) in layout::all_clones(tree)? {
-            if c.lifecycle != CloneLifecycle::Retired
-                && c.runtime.availability == Availability::Unknown
-            {
-                names.push(format!("clone {}", c.name));
+    }
+    let read = (|| -> Result<(), StoreError> {
+        for (loc, _) in seats {
+            for (_, c) in layout::list_clones(tree, &loc.folder)? {
+                if c.lifecycle != CloneLifecycle::Retired
+                    && c.runtime.availability == Availability::Unknown
+                {
+                    names.push(format!("clone {}", c.name));
+                }
             }
         }
         Ok(())
@@ -330,31 +324,35 @@ pub fn harness_hook_checks(claude: Option<&Path>, codex: Option<&Path>) -> Vec<C
 
 /// instruction_files (spec §2.2a, §4.1): every part of every live seat's render that the renderer replaces
 /// with the placeholder, found through the renderer's own part list.
+#[cfg(test)]
 pub(crate) fn instruction_files_check(tree: &dyn TreeRead) -> Vec<Check> {
-    let mut scopes = vec![InstructionScope::Global];
-    let mut seats = Vec::new();
-    let read = (|| -> Result<(), crate::ports::store::StoreError> {
-        for (_, t) in layout::list_teamspaces(tree)? {
-            if t.lifecycle != Lifecycle::Retired {
-                scopes.push(InstructionScope::Teamspace(t.id));
-            }
-        }
-        for (_, s) in layout::all_seats(tree)? {
-            if s.lifecycle != Lifecycle::Retired {
-                seats.push((s.id, s.name));
-            }
-        }
-        Ok(())
+    let loaded = (|| -> Result<_, StoreError> {
+        Ok((layout::list_teamspaces(tree)?, layout::all_seats(tree)?))
     })();
-    if let Err(e) = read {
-        return vec![warn_check(
+    match loaded {
+        Ok((ts, seats)) => instruction_files_check_with(tree, &ts, &seats),
+        Err(e) => vec![warn_check(
             "instruction_files",
             format!("cannot read the graph: {e}"),
-        )];
+        )],
     }
+}
+
+fn instruction_files_check_with(
+    tree: &dyn TreeRead,
+    teamspaces: &[(ObjectLocation, TeamspaceRecord)],
+    seats: &[(ObjectLocation, SeatRecord)],
+) -> Vec<Check> {
+    let mut scopes = vec![InstructionScope::Global];
+    for (_, t) in teamspaces {
+        if t.lifecycle != Lifecycle::Retired {
+            scopes.push(InstructionScope::Teamspace(t.id.clone()));
+        }
+    }
+    let mut seen = BTreeSet::new();
     let mut details: Vec<String> = Vec::new();
     let mut add = |d: String| {
-        if !details.contains(&d) {
+        if seen.insert(d.clone()) {
             details.push(d);
         }
     };
@@ -372,14 +370,20 @@ pub(crate) fn instruction_files_check(tree: &dyn TreeRead) -> Vec<Check> {
             Err(e) => add(e.to_string()),
         }
     }
-    for (id, name) in &seats {
-        match seat_parts(tree, id) {
-            Ok(p) => {
-                for x in p.findings {
+    for (loc, seat) in seats {
+        if seat.lifecycle == Lifecycle::Retired {
+            continue;
+        }
+        match seat_specific_findings(tree, loc, seat) {
+            Ok(findings) => {
+                for x in findings {
                     add(format!("{}: {}", x.path, x.reason));
                 }
             }
-            Err(e) => add(format!("seat {name}: cannot render instructions: {e}")),
+            Err(e) => add(format!(
+                "seat {}: cannot render instructions: {e}",
+                seat.name
+            )),
         }
     }
     if details.is_empty() {
@@ -439,16 +443,34 @@ fn worktree_dirty_check(entries: &[String]) -> Check {
 }
 
 /// Read side of the instance-derived lines: the graph at head and the journal, both read-only.
-fn instance_checks(root: &Path, checks: &mut Vec<Check>) {
+fn instance_checks(root: &Path, store: Result<&GitStore, &StoreError>, checks: &mut Vec<Check>) {
     let paths = InstancePaths::new(root);
-    match crate::store::GitStore::open(root).and_then(|s| s.head().map(|h| (s, h))) {
+    match store
+        .map_err(|e| e.to_string())
+        .and_then(|s| s.head().map(|h| (s, h)).map_err(|e| e.to_string()))
+    {
         Ok((store, head)) => {
-            let view = CommitView {
-                store: &store,
-                at: head,
-            };
-            checks.push(unknown_objects_check(&view));
-            checks.extend(instruction_files_check(&view));
+            let view = CommitView { store, at: head };
+            let loaded = (|| -> Result<_, StoreError> {
+                Ok((layout::list_teamspaces(&view)?, layout::all_seats(&view)?))
+            })();
+            match loaded {
+                Ok((teamspaces, seats)) => {
+                    checks.push(unknown_objects_check_with(&view, &teamspaces, &seats));
+                    checks.extend(instruction_files_check_with(&view, &teamspaces, &seats));
+                }
+                Err(e) => {
+                    checks.push(check(
+                        "unknown objects",
+                        false,
+                        format!("cannot read the graph: {e}"),
+                    ));
+                    checks.push(warn_check(
+                        "instruction_files",
+                        format!("cannot read the graph: {e}"),
+                    ));
+                }
+            }
             checks.push(undeliverable_check(&view));
         }
         Err(e) => {
@@ -522,15 +544,12 @@ fn attention_effects_check(
         .iter()
         .rev()
         .map(|r| {
-            let status = serde_json::to_value(r.status)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_owned));
             let err = r.last_error.as_deref().unwrap_or("no error recorded");
             format!(
                 "{} {} {}: {err}",
                 r.kind.as_str(),
                 r.object,
-                status.unwrap_or_else(|| format!("{:?}", r.status))
+                r.status.as_str()
             )
         })
         .collect();
@@ -574,13 +593,17 @@ pub fn doctor(env: &Env) -> DoctorReport {
         format!("{} ({src})", root.display()),
     ));
 
-    match crate::store::GitStore::open(&root) {
+    let store = crate::store::GitStore::open(&root);
+    match &store {
         Ok(_) => checks.push(check("instance repo", true, "opens, graph.toml on main")),
         Err(e) => checks.push(check("instance repo", false, e.to_string())),
     }
 
     let sock = socket_path(&root);
-    let hello_reply = hello(&sock);
+    let mut client = Client::connect(&sock, Duration::from_secs(2)).ok();
+    let hello_reply = client
+        .as_mut()
+        .and_then(|c| c.call("hello", serde_json::json!({})).ok());
     match &hello_reply {
         Some(h) => checks.push(check(
             "daemon",
@@ -639,11 +662,15 @@ pub fn doctor(env: &Env) -> DoctorReport {
     checks.push(worktree_dirty_check(&read_worktree_dirty(
         &InstancePaths::new(&root).worktree_dirty,
     )));
-    instance_checks(&root, &mut checks);
+    instance_checks(&root, store.as_ref(), &mut checks);
 
-    let status = Client::connect(&sock, Duration::from_secs(2))
-        .ok()
-        .and_then(|mut c| c.call("status", serde_json::json!({})).ok());
+    let status = if hello_reply.is_some() {
+        client
+            .as_mut()
+            .and_then(|c| c.call("status", serde_json::json!({})).ok())
+    } else {
+        None
+    };
     let comp = |name: &str| {
         status
             .as_ref()
@@ -662,12 +689,16 @@ pub fn doctor(env: &Env) -> DoctorReport {
         resolve_state_dir(&inputs),
         comp("threads").as_ref(),
     ));
-    checks.extend(restart_held_check(comp("clones").as_ref()));
-    checks.extend(resurrect_held_check(comp("clones").as_ref()));
-    match comp("journal") {
-        Some(j) => checks.push(check("journal", true, j.to_string())),
-        None => checks.push(check("journal", true, "no counts reported")),
-    }
+    checks.extend(held_check(
+        comp("clones").as_ref(),
+        "restart_held",
+        "restart held",
+    ));
+    checks.extend(held_check(
+        comp("clones").as_ref(),
+        "resurrect_held",
+        "resurrect held",
+    ));
     DoctorReport { checks }
 }
 
@@ -918,9 +949,9 @@ mod tests {
 
     #[test]
     fn instance_checks_without_journal_reports_none_yet() {
-        let (t, _store) = instance();
+        let (t, store) = instance();
         let mut checks = Vec::new();
-        instance_checks(&t.path().join("inst"), &mut checks);
+        instance_checks(&t.path().join("inst"), Ok(&store), &mut checks);
         let names: Vec<_> = checks.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(
             names,
@@ -986,19 +1017,26 @@ mod tests {
 
     #[test]
     fn resurrect_held_check_names_the_remedy() {
-        assert!(resurrect_held_check(None).is_none());
-        assert!(resurrect_held_check(Some(&serde_json::json!({ "resurrect_held": [] }))).is_none());
         let clones = serde_json::json!({ "resurrect_held": [{
             "clone": "c1", "name": "foreman", "seat": "seat-A", "pane": "w1:p9",
             "reason": "target_already_owned", "since": "t",
             "remedy": "an operator rebind brings the seat back: herdr-threads human seat rebind seat-A --pane w1:p9 --operator",
         }]});
-        let c = resurrect_held_check(Some(&clones)).expect("finding");
+        let c = held_check(Some(&clones), "resurrect_held", "resurrect held").expect("finding");
         assert_eq!(c.name, "resurrect held");
         assert!(c.ok && c.warn, "{c:?}");
         assert_eq!(
             c.detail,
             "foreman seat seat-A on pane w1:p9: target_already_owned; an operator rebind brings the seat back: herdr-threads human seat rebind seat-A --pane w1:p9 --operator"
+        );
+        assert!(held_check(None, "resurrect_held", "resurrect held").is_none());
+        assert!(
+            held_check(
+                Some(&serde_json::json!({ "resurrect_held": [] })),
+                "resurrect_held",
+                "resurrect held",
+            )
+            .is_none()
         );
     }
 
@@ -1011,7 +1049,7 @@ mod tests {
 
     #[test]
     fn instance_checks_with_journal_reports_attention_effects() {
-        let (t, _store) = instance();
+        let (t, store) = instance();
         let root = t.path().join("inst");
         let j = Journal::open(&InstancePaths::new(&root).journal).unwrap();
         j.upsert_effect(&attention_row(
@@ -1020,7 +1058,7 @@ mod tests {
         ))
         .unwrap();
         let mut checks = Vec::new();
-        instance_checks(&root, &mut checks);
+        instance_checks(&root, Ok(&store), &mut checks);
         let c = checks
             .iter()
             .find(|c| c.name == "attention effects")
@@ -1036,7 +1074,7 @@ mod tests {
             "reason": "rebind refused: unauthorized", "since": "2026-01-01T00:00:00+00:00",
             "remedy": "herdr-threads human seat rebind seat-1 --pane w1:p1 --operator",
         }]});
-        let c = restart_held_check(Some(&clones)).expect("a finding");
+        let c = held_check(Some(&clones), "restart_held", "restart held").expect("a finding");
         assert!(c.ok && c.warn, "{c:?}");
         assert!(
             c.detail
@@ -1045,8 +1083,15 @@ mod tests {
             c.detail
         );
         assert!(c.detail.contains("foreman") && c.detail.contains("unauthorized"));
-        assert!(restart_held_check(Some(&serde_json::json!({ "restart_held": [] }))).is_none());
-        assert!(restart_held_check(None).is_none());
+        assert!(
+            held_check(
+                Some(&serde_json::json!({ "restart_held": [] })),
+                "restart_held",
+                "restart held"
+            )
+            .is_none()
+        );
+        assert!(held_check(None, "restart_held", "restart held").is_none());
     }
 
     #[test]

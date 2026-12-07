@@ -126,22 +126,32 @@ pub async fn call_guard(root: &Path) -> io::Result<std::fs::File> {
 }
 /// Shared production call boundary; the guard must cover the external call only.
 pub async fn guard(root: &Path) -> io::Result<std::fs::File> {
-    let guard = call_guard(root).await?;
-    if root.join(".git").exists() {
-        check_call(root)?;
-    }
-    Ok(guard)
+    let root = root.to_owned();
+    let expected = EXPECTED_EPOCH.try_with(Clone::clone).unwrap_or_default();
+    tokio::task::spawn_blocking(move || {
+        let guard = lock(&root, "threads-calls.lock", false)?;
+        if root.join(".git").exists() {
+            check_call_with_expected(&root, &expected)?;
+        }
+        Ok(guard)
+    })
+    .await
+    .map_err(io::Error::other)?
 }
 tokio::task_local! { pub static EXPECTED_EPOCH: String; }
-pub fn check_call(root: &Path) -> io::Result<()> {
-    let current = committed(root)?.map(|t| t.epoch).unwrap_or_default();
-    let expected = EXPECTED_EPOCH.try_with(Clone::clone).unwrap_or_default();
+pub fn check_call_with_expected(root: &Path, expected: &str) -> io::Result<Option<Transition>> {
+    let transition = committed(root)?;
+    let current = transition.as_ref().map(|t| t.epoch.as_str()).unwrap_or("");
     if current != expected {
         return Err(recovery(
             "stale external call snapshot; retry from the current committed namespace",
         ));
     }
-    Ok(())
+    Ok(transition)
+}
+pub fn check_call(root: &Path) -> io::Result<()> {
+    let expected = EXPECTED_EPOCH.try_with(Clone::clone).unwrap_or_default();
+    check_call_with_expected(root, &expected).map(drop)
 }
 pub fn stamp(args: &mut serde_json::Value, epoch: &str) {
     args["threads_epoch"] = epoch.into();
@@ -159,11 +169,14 @@ pub fn salt(epoch: &str, key: &str) -> String {
         format!("{epoch}:{key}")
     }
 }
-pub fn intent_dir(intents: &Path, root: &Path) -> io::Result<PathBuf> {
-    Ok(match committed(root)? {
+pub fn intent_dir_for(intents: &Path, transition: Option<&Transition>) -> PathBuf {
+    match transition {
         None => intents.to_owned(),
         Some(t) => intents.with_file_name(format!("threads-intents-{}", t.epoch)),
-    })
+    }
+}
+pub fn intent_dir(intents: &Path, root: &Path) -> io::Result<PathBuf> {
+    Ok(intent_dir_for(intents, committed(root)?.as_ref()))
 }
 fn publish(path: &Path, value: &impl Serialize) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -214,6 +227,16 @@ fn seal_previous(intents: &Path, transition: &Transition) -> io::Result<()> {
 }
 /// Namespace publication and every writer commit share this lock. Historical records count as populated.
 pub fn ensure(intents: &Path, node: NodeUuid, graph_root: Option<&Path>) -> io::Result<()> {
+    ensure_with_committed(intents, node, graph_root, None)
+}
+
+/// [`ensure`] reusing an already-read `committed(graph_root)` result when available.
+pub fn ensure_with_committed(
+    intents: &Path,
+    node: NodeUuid,
+    graph_root: Option<&Path>,
+    committed_known: Option<Option<&Transition>>,
+) -> io::Result<()> {
     let _guard = lock_file(
         &intents
             .parent()
@@ -222,10 +245,21 @@ pub fn ensure(intents: &Path, node: NodeUuid, graph_root: Option<&Path>) -> io::
         true,
     )?;
     let saved = bound(intents)?;
-    if let Some(root) = graph_root
-        && root.join(".git").exists()
-        && let Some(t) = committed(root)?
-    {
+    let fetched;
+    let committed_t = match committed_known {
+        Some(t) => t,
+        None => {
+            fetched = if let Some(root) = graph_root
+                && root.join(".git").exists()
+            {
+                committed(root)?
+            } else {
+                None
+            };
+            fetched.as_ref()
+        }
+    };
+    if let Some(t) = committed_t {
         if node != t.node {
             return Err(recovery(format!(
                 "committed node {}, discovered {node}",
@@ -245,7 +279,7 @@ pub fn ensure(intents: &Path, node: NodeUuid, graph_root: Option<&Path>) -> io::
         }
         // Seal first: a crash must never expose the old journal under the target binding.
         // The committed marker authorizes retry after the seal but before publication.
-        seal_previous(intents, &t)?;
+        seal_previous(intents, t)?;
         if saved != Some(node) {
             publish(&binding_path(intents), &Binding { version: 1, node })?;
         }

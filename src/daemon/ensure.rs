@@ -46,7 +46,15 @@ impl SpawnGuard {
     }
 }
 
+const POLL_BACKOFF_MS: [u64; 4] = [10, 25, 50, 100];
+
+fn sleep_backoff(attempt: usize) {
+    let ms = POLL_BACKOFF_MS[attempt.min(POLL_BACKOFF_MS.len() - 1)];
+    std::thread::sleep(Duration::from_millis(ms));
+}
+
 fn poll_hello(paths: &InstancePaths, deadline: Instant) -> Option<serde_json::Value> {
+    let mut attempt = 0usize;
     loop {
         if let Some(reply) = hello(&paths.socket) {
             return Some(reply);
@@ -54,7 +62,8 @@ fn poll_hello(paths: &InstancePaths, deadline: Instant) -> Option<serde_json::Va
         if Instant::now() >= deadline {
             return None;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        sleep_backoff(attempt);
+        attempt = attempt.saturating_add(1);
     }
 }
 
@@ -127,6 +136,7 @@ pub fn ensure(env: &Env, timeout: Duration) -> anyhow::Result<EnsureOutcome> {
     }
     let mut child = cmd.spawn().context("spawning daemon")?;
     let deadline = Instant::now() + timeout;
+    let mut attempt = 0usize;
     loop {
         if guard.is_some() && super::lock::is_held(&paths.lock) {
             guard = None; // the daemon owns the instance now; later ensures wait for it instead of spawning
@@ -165,6 +175,7 @@ pub fn ensure(env: &Env, timeout: Duration) -> anyhow::Result<EnsureOutcome> {
                 paths.log.display()
             );
         }
-        std::thread::sleep(Duration::from_millis(100));
+        sleep_backoff(attempt);
+        attempt = attempt.saturating_add(1);
     }
 }

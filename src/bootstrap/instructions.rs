@@ -214,6 +214,7 @@ pub fn listed_finding(tree: &dyn TreeRead, f: &ListedFile) -> Result<Option<Find
 struct Collector {
     parts: Vec<Part>,
     findings: Vec<Finding>,
+    build_parts: bool,
 }
 
 impl Collector {
@@ -222,7 +223,11 @@ impl Collector {
             path: path.to_owned(),
             reason,
         });
-        placeholder(path)
+        if self.build_parts {
+            placeholder(path)
+        } else {
+            String::new()
+        }
     }
 
     /// Admissible UTF-8 text or the placeholder; `None` when the file is absent.
@@ -234,13 +239,19 @@ impl Collector {
         Ok(tree
             .read_file(path)?
             .map(|bytes| match check_content(&bytes) {
-                Ok(text) => text.to_owned(),
+                Ok(text) => {
+                    if self.build_parts {
+                        text.to_owned()
+                    } else {
+                        String::new()
+                    }
+                }
                 Err(e) => self.skip(path.as_str(), e.to_string()),
             }))
     }
 
     fn add(&mut self, label: String, path: &str, body: String) {
-        if body.trim().is_empty() {
+        if !self.build_parts || body.trim().is_empty() {
             return;
         }
         let body = newline_terminated(body);
@@ -261,16 +272,99 @@ impl Collector {
     ) -> Result<(), StoreError> {
         let path = f.path.as_str();
         let body = match listed_finding(tree, f)? {
-            Some(finding) => {
-                let body = self.skip(path, finding.reason);
-                Some(body)
-            }
-            None => tree
+            Some(finding) => Some(self.skip(path, finding.reason)),
+            None if self.build_parts => tree
                 .read_file(&f.path)?
                 .map(|b| String::from_utf8_lossy(&b).into_owned()),
+            None => None,
         };
         if let Some(body) = body {
             self.add(format!("{scope_word} {}", f.rel), path, body);
+        }
+        Ok(())
+    }
+
+    fn collect_seat_specific(
+        &mut self,
+        tree: &dyn TreeRead,
+        seat_loc: &ObjectLocation,
+        rec: &SeatRecord,
+    ) -> Result<(), StoreError> {
+        let mut roots = BTreeSet::new();
+        let mut members = BTreeSet::new();
+        for p in template_participation(tree, rec)? {
+            let tpl = &p.record.name;
+            if roots.insert(p.record.id.to_string()) {
+                let path = p.template.folder.join(AGENTS_MD)?;
+                if let Some(body) = self.read_text(tree, &path)? {
+                    let kind = if p.shared {
+                        "seat template"
+                    } else {
+                        "template"
+                    };
+                    self.add(format!("{kind} {tpl}"), path.as_str(), body);
+                }
+            }
+            let Some(member) = &p.member else { continue };
+            if !members.insert(member.id.to_string()) {
+                continue;
+            }
+            let md = member_agents_path(&p, member);
+            let mut body = self.read_text(tree, &md)?;
+            let path = if body.is_some() {
+                md
+            } else {
+                p.template.record_path.clone()
+            };
+            if let Some(resp) = &member.responsibility {
+                let line = match check_content(resp.as_bytes()) {
+                    Ok(_) => format!("responsibility: {resp}\n"),
+                    Err(e) => self.skip(
+                        path.as_str(),
+                        format!("responsibility of member {}: {e}", member.name),
+                    ),
+                };
+                if self.build_parts {
+                    let mut text = newline_terminated(body.take().unwrap_or_default());
+                    if text.trim().is_empty() {
+                        text.clear();
+                    }
+                    body = Some(text + &line);
+                }
+            }
+            if let Some(body) = body {
+                self.add(
+                    format!("template {tpl} member {}", member.name),
+                    path.as_str(),
+                    body,
+                );
+            }
+        }
+
+        if !rec.overrides.instructions_sections.is_empty() {
+            let composed: String = rec
+                .overrides
+                .instructions_sections
+                .iter()
+                .map(|s| newline_terminated(format!("### {}\n{}", s.name, s.body)))
+                .collect();
+            let body = match check_content(composed.as_bytes()) {
+                Ok(_) => composed,
+                Err(e) => self.skip(
+                    seat_loc.record_path.as_str(),
+                    format!("instructions_sections: {e}"),
+                ),
+            };
+            self.add("seat sections".into(), seat_loc.record_path.as_str(), body);
+        }
+
+        let own = source::list_files(tree, &InstructionScope::Seat(rec.id.clone()))
+            .map_err(instruction_err)?;
+        for f in own.iter().filter(|f| f.rel != AGENTS_MD) {
+            self.listed(tree, "seat", f)?;
+        }
+        for f in own.iter().filter(|f| f.rel == AGENTS_MD) {
+            self.listed(tree, "seat", f)?;
         }
         Ok(())
     }
@@ -290,6 +384,21 @@ pub fn revision_line(name: &str, seat: &SeatId, short_rev: &str) -> String {
     )
 }
 
+/// Seat-specific and template instruction findings for `rec`, excluding global and teamspace files.
+pub(crate) fn seat_specific_findings(
+    tree: &dyn TreeRead,
+    seat_loc: &ObjectLocation,
+    rec: &SeatRecord,
+) -> Result<Vec<Finding>, StoreError> {
+    let mut c = Collector {
+        parts: Vec::new(),
+        findings: Vec::new(),
+        build_parts: false,
+    };
+    c.collect_seat_specific(tree, seat_loc, rec)?;
+    Ok(c.findings)
+}
+
 /// The seat's ordered render parts (spec §4.1) and the substitutions made, from the committed `tree` only.
 /// The one part list shared by the renderer and doctor.
 pub fn seat_parts(tree: &dyn TreeRead, seat: &SeatId) -> Result<SeatParts, StoreError> {
@@ -299,6 +408,7 @@ pub fn seat_parts(tree: &dyn TreeRead, seat: &SeatId) -> Result<SeatParts, Store
     let mut c = Collector {
         parts: Vec::new(),
         findings: Vec::new(),
+        build_parts: true,
     };
 
     for f in source::list_files(tree, &InstructionScope::Global).map_err(instruction_err)? {
@@ -308,81 +418,7 @@ pub fn seat_parts(tree: &dyn TreeRead, seat: &SeatId) -> Result<SeatParts, Store
     for f in source::list_files(tree, &team).map_err(instruction_err)? {
         c.listed(tree, "teamspace", &f)?;
     }
-
-    let mut roots = BTreeSet::new();
-    let mut members = BTreeSet::new();
-    for p in template_participation(tree, &rec)? {
-        let tpl = &p.record.name;
-        if roots.insert(p.record.id.to_string()) {
-            let path = p.template.folder.join(AGENTS_MD)?;
-            if let Some(body) = c.read_text(tree, &path)? {
-                let kind = if p.shared {
-                    "seat template"
-                } else {
-                    "template"
-                };
-                c.add(format!("{kind} {tpl}"), path.as_str(), body);
-            }
-        }
-        let Some(member) = &p.member else { continue };
-        if !members.insert(member.id.to_string()) {
-            continue;
-        }
-        let md = member_agents_path(&p, member);
-        let mut body = c.read_text(tree, &md)?;
-        let path = if body.is_some() {
-            md
-        } else {
-            p.template.record_path.clone()
-        };
-        if let Some(resp) = &member.responsibility {
-            let line = match check_content(resp.as_bytes()) {
-                Ok(_) => format!("responsibility: {resp}\n"),
-                Err(e) => c.skip(
-                    path.as_str(),
-                    format!("responsibility of member {}: {e}", member.name),
-                ),
-            };
-            let mut text = newline_terminated(body.take().unwrap_or_default());
-            if text.trim().is_empty() {
-                text.clear();
-            }
-            body = Some(text + &line);
-        }
-        if let Some(body) = body {
-            c.add(
-                format!("template {tpl} member {}", member.name),
-                path.as_str(),
-                body,
-            );
-        }
-    }
-
-    if !rec.overrides.instructions_sections.is_empty() {
-        let composed: String = rec
-            .overrides
-            .instructions_sections
-            .iter()
-            .map(|s| newline_terminated(format!("### {}\n{}", s.name, s.body)))
-            .collect();
-        let body = match check_content(composed.as_bytes()) {
-            Ok(_) => composed,
-            Err(e) => c.skip(
-                seat_loc.record_path.as_str(),
-                format!("instructions_sections: {e}"),
-            ),
-        };
-        c.add("seat sections".into(), seat_loc.record_path.as_str(), body);
-    }
-
-    let own =
-        source::list_files(tree, &InstructionScope::Seat(seat.clone())).map_err(instruction_err)?;
-    for f in own.iter().filter(|f| f.rel != AGENTS_MD) {
-        c.listed(tree, "seat", f)?;
-    }
-    for f in own.iter().filter(|f| f.rel == AGENTS_MD) {
-        c.listed(tree, "seat", f)?;
-    }
+    c.collect_seat_specific(tree, &seat_loc, &rec)?;
 
     Ok(SeatParts {
         rec,
@@ -652,6 +688,7 @@ mod tests {
         let mut c = Collector {
             parts: Vec::new(),
             findings: Vec::new(),
+            build_parts: true,
         };
         c.add("l".into(), "p.md", "héllo".into());
         c.add("blank".into(), "q.md", "  \n".into());
@@ -667,6 +704,7 @@ mod tests {
         let mut c = Collector {
             parts: Vec::new(),
             findings: Vec::new(),
+            build_parts: true,
         };
         for (label, body) in parts {
             c.add((*label).into(), &format!("{label}.md"), (*body).into());

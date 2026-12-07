@@ -1,7 +1,9 @@
 //! `status`, `doctor` — owned by hg-zmi.4.
 use crate::cli::daemon_error;
-use crate::config::{Env, InstancePaths, plugin_config_dir_via_herdr};
-use crate::daemon::client::{CallMode, ClientError, EXIT_NO_INSTANCE, call_daemon};
+use crate::config::{Env, InstancePaths};
+use crate::daemon::client::{
+    CallMode, ClientError, EXIT_NO_INSTANCE, call_daemon, instance_or_none,
+};
 use crate::ports::store::Store;
 use clap::Subcommand;
 use std::process::ExitCode;
@@ -81,14 +83,13 @@ fn status() -> anyhow::Result<ExitCode> {
         }
         // Daemon-less read: report straight from the instance on disk.
         Err(ClientError::Unavailable(reason)) => direct_status(&reason),
+        Err(ClientError::Frame(err)) => direct_status(&err.to_string()),
         Err(e) => Err(e.into()),
     }
 }
 
 fn direct_status(reason: &str) -> anyhow::Result<ExitCode> {
-    let env = Env::from_process();
-    let Some((root, _)) = crate::config::locate_instance(&env, &plugin_config_dir_via_herdr) else {
-        eprintln!("no instance configured — run herdr-graph init");
+    let Some(root) = instance_or_none() else {
         return Ok(ExitCode::from(EXIT_NO_INSTANCE));
     };
     let paths = InstancePaths::new(&root);

@@ -1,7 +1,7 @@
 //! `adopt` (onboarding design): bringing existing Herdr/threads spaces under graph. This group holds the
 //! read-only `inspect`; it plans and changes nothing.
 use crate::cli::daemon_error;
-use crate::daemon::client::{CallMode, call_daemon};
+use crate::daemon::client::CallMode;
 use clap::Subcommand;
 use serde_json::{Value, json};
 use std::io::Read;
@@ -33,13 +33,13 @@ pub fn run(cmd: Commands) -> anyhow::Result<ExitCode> {
     let Commands::Adopt {
         cmd: AdoptCmd::Inspect { target },
     } = cmd;
-    let mut reply = match call_daemon(
+    let mut reply = match daemon_error::call(
         "adopt.inspect",
         json!({ "target": target }),
         CallMode::NoEnsure,
     ) {
         Ok(v) => v,
-        Err(e) => return Ok(daemon_error::report(e)),
+        Err(code) => return Ok(code),
     };
     let bin = std::env::var_os("HERDR_THREADS_BIN")
         .filter(|b| !b.is_empty())

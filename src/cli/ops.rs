@@ -3,8 +3,7 @@
 //! Reads (`ops`, `op`, `check-instruction`) never start a daemon: with none running they exit 5 through
 //! `cli::daemon_error`. `cancel` and `reassign` mutate, so they ensure the daemon.
 use crate::cli::daemon_error;
-use crate::daemon::client::{CallMode, call_daemon};
-use crate::daemon::client::{EXIT_NO_INSTANCE, instance_or_none};
+use crate::daemon::client::{CallMode, EXIT_NO_INSTANCE, instance_or_none};
 use crate::inspect::log::RequesterView;
 use crate::inspect::output::{Envelope, Format, View, print};
 use crate::inspect::scope::Scope;
@@ -76,14 +75,9 @@ pub fn run(cmd: Commands) -> anyhow::Result<ExitCode> {
     }
 }
 
-/// A call to the daemon; a failure is reported through `cli::daemon_error`.
-fn call(kind: &str, args: Value, mode: CallMode) -> Result<Value, ExitCode> {
-    call_daemon(kind, args, mode).map_err(daemon_error::report)
-}
-
 /// A read: ask the daemon, never start one.
 fn read(kind: &str, args: Value) -> Result<Value, ExitCode> {
-    call(kind, args, CallMode::NoEnsure)
+    daemon_error::call(kind, args, CallMode::NoEnsure)
 }
 
 fn parse_op(s: &str) -> anyhow::Result<OpId> {
@@ -288,7 +282,7 @@ fn show(id: &str) -> anyhow::Result<ExitCode> {
 
 fn cancel(op: &str) -> anyhow::Result<ExitCode> {
     let op = parse_op(op)?;
-    let reply = match call("ops.cancel", json!({ "op": op }), CallMode::Ensure) {
+    let reply = match daemon_error::call("ops.cancel", json!({ "op": op }), CallMode::Ensure) {
         Ok(v) => v,
         Err(code) => return Ok(code),
     };
@@ -298,7 +292,7 @@ fn cancel(op: &str) -> anyhow::Result<ExitCode> {
 
 fn reassign(op: &str, to: &str) -> anyhow::Result<ExitCode> {
     let op = parse_op(op)?;
-    let reply = match call(
+    let reply = match daemon_error::call(
         "ops.reassign",
         json!({ "op": op, "to": to }),
         CallMode::Ensure,

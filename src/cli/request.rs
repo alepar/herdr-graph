@@ -138,14 +138,15 @@ fn mutate(kind: &str, args: serde_json::Value) -> anyhow::Result<ExitCode> {
 }
 
 fn list(filter: ListFilter) -> anyhow::Result<ExitCode> {
-    let rows: Vec<RequestRow> = match call_daemon(
+    let v = match daemon_error::call(
         "request.list",
         serde_json::to_value(filter)?,
         CallMode::NoEnsure,
     ) {
-        Ok(v) => serde_json::from_value(v["requests"].clone())?,
-        Err(e) => return Ok(daemon_error::report(e)),
+        Ok(v) => v,
+        Err(code) => return Ok(code),
     };
+    let rows: Vec<RequestRow> = serde_json::from_value(v["requests"].clone())?;
     for row in rows {
         println!("{}", row.render());
     }

@@ -2,21 +2,24 @@
 //! for a warning only: it answers no query, so it is not a daemon fallback (B1). Any failure prints nothing.
 use crate::cli::{Command, seat};
 use crate::config::{Env, plugin_config_dir_via_herdr};
-use crate::model::manager::Pointers;
+use crate::model::common::Lifecycle;
 use crate::plan::managers::NODE_MANAGER_SET_USAGE;
+use crate::store::layout;
 use crate::store::tree::TreeRead;
 
 pub fn warning_text() -> String {
     format!("herdr-graph: warning: no node manager is assigned; run {NODE_MANAGER_SET_USAGE}")
 }
 
-/// False for init, setup, daemon and `seat --hook-prompt`.
+/// False for init, setup, daemon, session-report, content and `seat --hook-prompt`.
 pub fn applies(cmd: &Command) -> bool {
     !matches!(
         cmd,
         Command::Init(_)
             | Command::Setup(_)
             | Command::Daemon(_)
+            | Command::Session(_)
+            | Command::Content(_)
             | Command::Seat(seat::Commands::Seat {
                 hook_prompt: true,
                 ..
@@ -27,9 +30,17 @@ pub fn applies(cmd: &Command) -> bool {
 /// The warning for the committed tree, or None: a non-retired seat exists and no live node manager is set
 /// (unset, missing or retired). Read errors give None.
 pub fn check(tree: &dyn TreeRead) -> Option<String> {
-    let p = Pointers::load(tree).ok()?;
-    let has_live_seat = p.seats.values().any(|s| !s.retired);
-    (has_live_seat && p.live_node_manager().is_none()).then(warning_text)
+    if crate::model::manager::live_node_manager(tree)
+        .ok()?
+        .is_some()
+    {
+        return None;
+    }
+    let has_live_seat = layout::all_seats(tree)
+        .ok()?
+        .iter()
+        .any(|(_, s)| s.lifecycle != Lifecycle::Retired);
+    has_live_seat.then(warning_text)
 }
 
 /// Locate the instance (no instance, nothing), open its GitStore at HEAD, `check`, eprintln once.
@@ -78,8 +89,19 @@ mod tests {
             &["setup", "claude"],
             &["daemon"],
             &["daemon", "--ensure"],
-            &["seat", "--hook-prompt"],
-            &["seat", "--hook-prompt", "--codex"],
+            &["seat", "--hook-prompt"][..],
+            &["seat", "--hook-prompt", "--codex"][..],
+            &["session-report", "--from-hook", "claude"][..],
+            &[
+                "content",
+                "write",
+                "--object",
+                "st_x",
+                "--rel",
+                "notes/a.md",
+                "--from",
+                "/tmp/a",
+            ][..],
         ] {
             assert!(!applies(&cmd(argv)), "{argv:?}");
         }

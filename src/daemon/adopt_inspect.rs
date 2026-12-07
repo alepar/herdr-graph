@@ -7,7 +7,7 @@ use crate::model::IdKind;
 use crate::model::common::CloneLifecycle;
 use crate::model::harness::for_agent_kind;
 use crate::observe::sessions::capture_session;
-use crate::ports::herdr::{HerdrApi, HerdrSnapshot, PaneInfo, ProcessInfo, TabInfo, WorkspaceInfo};
+use crate::ports::herdr::{HerdrApi, HerdrSnapshot, PaneInfo, TabInfo, WorkspaceInfo};
 use crate::ports::store::Store;
 use crate::ports::threads::{ThreadsSeatRef, ThreadsSeatView};
 use crate::reconcile::planner::token_of;
@@ -93,52 +93,86 @@ fn git_toplevel(cwd: &Path) -> Option<String> {
     (!s.is_empty()).then(|| s.to_owned())
 }
 
-async fn threads_facts(d: &AdoptInspectDeps, pane: &PaneInfo) -> Value {
-    if pane.agent.is_none() {
-        return json!({ "seat": null, "seat_note": "no agent in pane; not resolved" });
-    }
-    let seat = match d.seats.seat_for(&pane.id).await {
-        Ok(Some(s)) => s,
-        Ok(None) => {
-            return json!({ "seat": null, "seat_note": "threads maps no seat to this pane" });
-        }
-        Err(e) => return json!({ "seat": null, "seat_error": e.to_string() }),
-    };
-    let mut out = json!({ "seat": seat.0 });
-    match d.seat_view.inspect(std::slice::from_ref(&seat)).await {
-        Ok(map) => match map.get(&ThreadsSeatRef(seat.0.clone())) {
-            Some(st) => out["status"] = json!(st),
-            None => out["status_error"] = json!("seat view refused this seat"),
-        },
-        Err(e) => out["status_error"] = json!(e.to_string()),
-    }
-    out
+enum SeatLookup {
+    NoAgent,
+    Found(ThreadsSeatRef),
+    NoneMapped,
+    Error(String),
 }
 
-async fn pane_facts(d: &AdoptInspectDeps, pane: &PaneInfo) -> Value {
+struct PanePartial {
+    idx: usize,
+    out: Value,
+    seat: Option<ThreadsSeatRef>,
+}
+
+async fn lookup_seat(d: &AdoptInspectDeps, pane: &PaneInfo) -> SeatLookup {
+    if pane.agent.is_none() {
+        return SeatLookup::NoAgent;
+    }
+    match d.seats.seat_for(&pane.id).await {
+        Ok(Some(s)) => SeatLookup::Found(s),
+        Ok(None) => SeatLookup::NoneMapped,
+        Err(e) => SeatLookup::Error(e.to_string()),
+    }
+}
+
+async fn pane_facts(d: &AdoptInspectDeps, idx: usize, pane: &PaneInfo) -> PanePartial {
     let cwd = pane.cwd.clone();
-    let git = match cwd.clone() {
-        Some(c) => tokio::task::spawn_blocking(move || git_toplevel(&c))
+    let git_fut = async {
+        match cwd.clone() {
+            Some(c) => tokio::task::spawn_blocking(move || git_toplevel(&c))
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        }
+    };
+    let proc_fut = async {
+        match &d.herdr {
+            Some(h) => match h.process_info(&pane.id).await {
+                Ok(p) => (Some(p), None),
+                Err(e) => (None, Some(e.to_string())),
+            },
+            None => (None, Some("no herdr client".into())),
+        }
+    };
+    let seat_fut = lookup_seat(d, pane);
+    let (git, (process, process_error), seat_lookup) = tokio::join!(git_fut, proc_fut, seat_fut);
+
+    let harness = pane.agent.as_ref().and_then(|a| for_agent_kind(&a.kind));
+    let session = match (harness, pane.agent.is_some()) {
+        (Some(h), true) => {
+            let pane_c = pane.clone();
+            let proc_c = process.clone();
+            let claude_root = d.claude_root.clone();
+            let recorded = cwd.clone().unwrap_or_default();
+            tokio::task::spawn_blocking(move || {
+                capture_session(h, &pane_c, proc_c.as_ref(), &claude_root, &recorded)
+            })
             .await
             .ok()
-            .flatten(),
-        None => None,
-    };
-    let harness = pane.agent.as_ref().and_then(|a| for_agent_kind(&a.kind));
-    let (process, process_error): (Option<ProcessInfo>, Option<String>) = match &d.herdr {
-        Some(h) => match h.process_info(&pane.id).await {
-            Ok(p) => (Some(p), None),
-            Err(e) => (None, Some(e.to_string())),
-        },
-        None => (None, Some("no herdr client".into())),
-    };
-    let session = match (harness, pane.agent.as_ref()) {
-        (Some(h), Some(_)) => {
-            let recorded = cwd.clone().unwrap_or_default();
-            capture_session(h, pane, process.as_ref(), &d.claude_root, &recorded)
-                .map(|c| json!({ "native_session_id": c.native_session_id, "transcript_path": c.transcript_path }))
+            .flatten()
+            .map(|c| {
+                json!({ "native_session_id": c.native_session_id, "transcript_path": c.transcript_path })
+            })
         }
         _ => None,
+    };
+    let (seat_ref, threads) = match seat_lookup {
+        SeatLookup::NoAgent => (
+            None,
+            json!({ "seat": null, "seat_note": "no agent in pane; not resolved" }),
+        ),
+        SeatLookup::NoneMapped => (
+            None,
+            json!({ "seat": null, "seat_note": "threads maps no seat to this pane" }),
+        ),
+        SeatLookup::Error(e) => (None, json!({ "seat": null, "seat_error": e })),
+        SeatLookup::Found(s) => {
+            let v = json!({ "seat": s.0 });
+            (Some(s), v)
+        }
     };
     let mut out = json!({
         "id": pane.id,
@@ -153,12 +187,16 @@ async fn pane_facts(d: &AdoptInspectDeps, pane: &PaneInfo) -> Value {
             "is_shell": p.is_shell,
         })),
         "session": session,
-        "threads": threads_facts(d, pane).await,
+        "threads": threads,
     });
     if let Some(e) = process_error {
         out["process_error"] = json!(e);
     }
-    out
+    PanePartial {
+        idx,
+        out,
+        seat: seat_ref,
+    }
 }
 
 async fn handle(d: &Arc<AdoptInspectDeps>, args: &Value) -> Result<Value, CommandError> {
@@ -178,41 +216,110 @@ async fn handle(d: &Arc<AdoptInspectDeps>, args: &Value) -> Result<Value, Comman
     let (ws, tab, panes) = resolve(&snap, target)?;
     // A token naming a clone that is retired in the committed head (a released adoption) or unknown to it
     // leaves the pane unmanaged, so a released tab can be inspected and adopted again.
-    let live = match &d.store {
-        Some(store) => {
-            let at = store
-                .head()
-                .map_err(|e| CommandError::unavailable(e.to_string()))?;
-            let view = CommitView {
-                store: store.as_ref(),
-                at,
-            };
-            let clones =
-                layout::all_clones(&view).map_err(|e| CommandError::unavailable(e.to_string()))?;
-            Some(
-                clones
-                    .into_iter()
-                    .filter(|(_, c)| c.lifecycle != CloneLifecycle::Retired)
-                    .map(|(_, c)| c.id.as_str().to_owned())
-                    .collect::<BTreeSet<String>>(),
-            )
+    let candidate_managed: Vec<(&PaneInfo, String)> = panes
+        .iter()
+        .filter_map(|p| managed_clone(&p.metadata).map(|c| (*p, c)))
+        .collect();
+    if !candidate_managed.is_empty() {
+        let live = match &d.store {
+            Some(store) => {
+                let store = store.clone();
+                let set = tokio::task::spawn_blocking(move || {
+                    let at = store
+                        .head()
+                        .map_err(|e| CommandError::unavailable(e.to_string()))?;
+                    let view = CommitView {
+                        store: store.as_ref(),
+                        at,
+                    };
+                    let clones = layout::all_clones(&view)
+                        .map_err(|e| CommandError::unavailable(e.to_string()))?;
+                    Ok::<_, CommandError>(
+                        clones
+                            .into_iter()
+                            .filter(|(_, c)| c.lifecycle != CloneLifecycle::Retired)
+                            .map(|(_, c)| c.id.as_str().to_owned())
+                            .collect::<BTreeSet<String>>(),
+                    )
+                })
+                .await
+                .map_err(|e| CommandError::internal(format!("adopt.inspect task failed: {e}")))??;
+                Some(set)
+            }
+            None => None,
+        };
+        if let Some((p, cl)) = candidate_managed
+            .iter()
+            .find(|(_, c)| live.as_ref().is_none_or(|l| l.contains(c)))
+        {
+            return Err(CommandError::bad_request(format!(
+                "pane {} is managed by graph (clone {cl})",
+                p.id
+            )));
         }
-        None => None,
-    };
-    if let Some((p, cl)) = panes.iter().find_map(|p| {
-        managed_clone(&p.metadata)
-            .filter(|c| live.as_ref().is_none_or(|l| l.contains(c)))
-            .map(|c| (p, c))
-    }) {
-        return Err(CommandError::bad_request(format!(
-            "pane {} is managed by graph (clone {cl})",
-            p.id
-        )));
     }
-    let mut out = Vec::with_capacity(panes.len());
-    for p in panes {
-        out.push(pane_facts(d, p).await);
+
+    let expected_epoch = crate::threads::namespace::EXPECTED_EPOCH
+        .try_with(Clone::clone)
+        .ok();
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, p) in panes.iter().enumerate() {
+        let d = d.clone();
+        let pane = (*p).clone();
+        let epoch = expected_epoch.clone();
+        set.spawn(async move {
+            match epoch {
+                Some(e) => {
+                    crate::threads::namespace::EXPECTED_EPOCH
+                        .scope(e, pane_facts(&d, idx, &pane))
+                        .await
+                }
+                None => pane_facts(&d, idx, &pane).await,
+            }
+        });
     }
+    let mut partials = Vec::with_capacity(panes.len());
+    while let Some(res) = set.join_next().await {
+        partials.push(
+            res.map_err(|e| CommandError::internal(format!("adopt.inspect task failed: {e}")))?,
+        );
+    }
+    partials.sort_by_key(|p| p.idx);
+
+    let seats: Vec<ThreadsSeatRef> = partials
+        .iter()
+        .filter_map(|p| p.seat.as_ref())
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if !seats.is_empty() {
+        match d.seat_view.inspect(&seats).await {
+            Ok(map) => {
+                for p in &mut partials {
+                    if let Some(seat) = &p.seat {
+                        match map.get(seat) {
+                            Some(st) => p.out["threads"]["status"] = json!(st),
+                            None => {
+                                p.out["threads"]["status_error"] =
+                                    json!("seat view refused this seat")
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                for p in &mut partials {
+                    if p.seat.is_some() {
+                        p.out["threads"]["status_error"] = json!(msg);
+                    }
+                }
+            }
+        }
+    }
+
+    let out: Vec<Value> = partials.into_iter().map(|p| p.out).collect();
     Ok(json!({
         "schema": 1,
         "target": target,

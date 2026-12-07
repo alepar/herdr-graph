@@ -65,13 +65,15 @@ pub fn run(cmd: Commands) -> anyhow::Result<ExitCode> {
     };
     match action {
         InstructionsAction::Stack { .. } => unreachable!("handled above"),
-        InstructionsAction::Show { words } => {
-            let mut text = show_text(&view, &words)?;
-            if !text.ends_with('\n') {
-                text.push('\n');
+        InstructionsAction::Show { words } => match show_text(&view, &words) {
+            Ok(mut text) => {
+                if !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                print!("{text}");
             }
-            print!("{text}");
-        }
+            Err(e) => return Ok(crate::inspect::fail(&e)),
+        },
     }
     Ok(ExitCode::SUCCESS)
 }

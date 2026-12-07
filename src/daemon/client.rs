@@ -5,12 +5,11 @@ use crate::ipc::{
     FrameError, IPC_VERSION, IpcCommand, IpcErrorCode, IpcRequest, IpcResponse, IpcResult,
     read_frame, write_frame,
 };
-use std::io::IsTerminal;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::budget::CALL_TIMEOUT;
+pub use super::budget::CALL_TIMEOUT;
 
 pub const EXIT_NO_INSTANCE: u8 = 2;
 /// The change was admitted and is still running (finishes in the background).
@@ -38,6 +37,7 @@ pub enum ClientError {
 
 pub struct Client {
     stream: UnixStream,
+    caller: Option<serde_json::Value>,
 }
 
 impl Client {
@@ -46,14 +46,20 @@ impl Client {
         let stream = UnixStream::connect(socket)?;
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
-        Ok(Client { stream })
+        Ok(Client {
+            stream,
+            caller: None,
+        })
     }
 
     pub fn call(
         &mut self,
         kind: &str,
-        args: serde_json::Value,
+        mut args: serde_json::Value,
     ) -> Result<serde_json::Value, ClientError> {
+        if let (Some(caller), Some(obj)) = (&self.caller, args.as_object_mut()) {
+            obj.entry("_caller").or_insert_with(|| caller.clone());
+        }
         let request_id = ulid::Ulid::new().to_string();
         let req = IpcRequest {
             version: IPC_VERSION,
@@ -87,15 +93,7 @@ pub fn hello(socket: &Path) -> Option<serde_json::Value> {
 }
 
 pub fn caller_info_from_env() -> CallerInfo {
-    let env = Env::from_process();
-    CallerInfo {
-        pane_id: env.pane_id,
-        graph_clone: env.graph_clone,
-        graph_seat: env.graph_seat,
-        cwd: std::env::current_dir().ok(),
-        tty: std::io::stdin().is_terminal(),
-        herdr_socket: env.herdr_socket,
-    }
+    CallerInfo::from_env(&Env::from_process())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,23 +106,9 @@ pub enum CallMode {
 
 /// Locate instance → connect → on failure with CallMode::Ensure: if HERDR_SOCKET_PATH is unset →
 /// NotInHerdr; else run ensure (STARTUP_WAIT) once and retry once; still failing → Unavailable(<reason>).
-/// Verifies `hello.herdr_socket` matches this process's HERDR_SOCKET_PATH when both are set (decision 1).
-/// Injects args["_caller"].
-pub fn call_daemon(
-    kind: &str,
-    args: serde_json::Value,
-    mode: CallMode,
-) -> Result<serde_json::Value, ClientError> {
-    call_daemon_with_timeout(kind, args, mode, CALL_TIMEOUT)
-}
-
-/// `call_daemon` with `timeout` bounding every connect-time read and write instead of `CALL_TIMEOUT`.
-pub fn call_daemon_with_timeout(
-    kind: &str,
-    mut args: serde_json::Value,
-    mode: CallMode,
-    timeout: Duration,
-) -> Result<serde_json::Value, ClientError> {
+/// Attaches `CallerInfo` from the current environment so every `.call()` on the returned `Client`
+/// injects `args["_caller"]` (the daemon verifies `herdr_socket` server-side).
+pub fn connect_daemon(mode: CallMode, timeout: Duration) -> Result<Client, ClientError> {
     let env = Env::from_process();
     let (root, _) = crate::config::locate_instance(&env, &plugin_config_dir_via_herdr)
         .ok_or(ClientError::NoInstance)?;
@@ -144,26 +128,28 @@ pub fn call_daemon_with_timeout(
                 .map_err(|e| ClientError::Unavailable(format!("not running after ensure ({e})")))?
         }
     };
-    if let Some(mine) = &env.herdr_socket {
-        let reply = client.call("hello", serde_json::json!({}))?;
-        let theirs = reply["herdr_socket"].as_str().map(PathBuf::from);
-        if theirs.as_deref() != Some(mine.as_path()) {
-            return Err(ClientError::Unavailable(format!(
-                "daemon for this instance is attached to Herdr socket {}; this pane uses {}",
-                theirs
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "<unknown>".into()),
-                mine.display()
-            )));
-        }
-    }
-    if let Some(obj) = args.as_object_mut() {
-        obj.insert(
-            "_caller".into(),
-            serde_json::to_value(caller_info_from_env()).expect("caller info serializes"),
-        );
-    }
-    client.call(kind, args)
+    client.caller =
+        Some(serde_json::to_value(CallerInfo::from_env(&env)).expect("caller info serializes"));
+    Ok(client)
+}
+
+/// Locate instance → connect (ensuring if `CallMode::Ensure`) → inject `args["_caller"]` → call `kind`.
+pub fn call_daemon(
+    kind: &str,
+    args: serde_json::Value,
+    mode: CallMode,
+) -> Result<serde_json::Value, ClientError> {
+    call_daemon_with_timeout(kind, args, mode, CALL_TIMEOUT)
+}
+
+/// `call_daemon` with `timeout` bounding every connect-time read and write instead of `CALL_TIMEOUT`.
+pub fn call_daemon_with_timeout(
+    kind: &str,
+    args: serde_json::Value,
+    mode: CallMode,
+    timeout: Duration,
+) -> Result<serde_json::Value, ClientError> {
+    connect_daemon(mode, timeout)?.call(kind, args)
 }
 
 /// For read-only commands: Some(instance root), or None after printing "no instance configured — run herdr-graph init"
@@ -199,7 +185,10 @@ mod tests {
             write_frame(&mut b, &resp).unwrap();
         });
         a.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let mut client = Client { stream: a };
+        let mut client = Client {
+            stream: a,
+            caller: None,
+        };
         let err = client
             .call("seat.resolve", serde_json::json!({}))
             .unwrap_err();

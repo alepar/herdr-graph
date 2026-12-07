@@ -143,6 +143,20 @@ pub enum EffectStatus {
     BlockedNeedsHuman,
 }
 
+impl EffectStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Done => "done",
+            Self::Obsolete => "obsolete",
+            Self::Failed => "failed",
+            Self::Unknown => "unknown",
+            Self::NeedsRevision => "needs_revision",
+            Self::BlockedNeedsHuman => "blocked_needs_human",
+        }
+    }
+}
+
 /// `induced = true` marks induced container closures predicted by plans (spec §3.3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PredictedEnd {
