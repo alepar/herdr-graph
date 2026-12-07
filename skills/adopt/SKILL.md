@@ -9,9 +9,18 @@ Bring one live session under the graph. Nothing is relaunched. Every change is a
 
 ## Steps
 
-1. Pick the session. The user names one tab or pane. Adopt one session at a time and never batch.
-   `herdr-graph roster --live --unmanaged` lists what is still unmanaged (ids and labels only).
-   Sessions the user does not pick stay unseated.
+0. Preflight. Run `herdr-graph doctor` (or `herdr-graph status`) first to confirm the daemon is
+   running and connected to herdr-threads >= 3.6.0. Stop and report if setup or the daemon is
+   unhealthy.
+
+1. Pick one session. Adopt one tab at a time and never batch.
+   Run `herdr-graph roster --live --unmanaged` to list what is still unmanaged (ids and labels only).
+   If the user named a whole workspace or has not picked a specific tab yet, show the unmanaged
+   tabs, recommend the best first choice (if the graph has no seats yet, recommend the
+   longest-lived coordinator tab because the first seat becomes the node manager), and ask them
+   to confirm that one tab. Sessions the user does not pick stay unseated.
+   Harnesses without `setup` integration (for example `agy` or other third-party CLIs) should
+   normally stay unmanaged unless the user explicitly asks to adopt the tab as a `shell` seat.
 
 2. Gather. Read only; change nothing.
    - `herdr-graph adopt inspect <tab|pane>`: ids, labels, cwd, git toplevel, agent kind, argv,
@@ -39,8 +48,12 @@ Bring one live session under the graph. Nothing is relaunched. Every change is a
       workspace's pane cwds. When it is not unique, leave `--project-repo` out and say why.
    2. `herdr-graph plan --json seat adopt <tab-id> --name <name> --harness <harness>`.
       Explain the observed harness, model and args it records and that nothing is relaunched.
-   3. Instruction drafts. Write `AGENTS.md` (the role) and `rules/<name>.md` (standing rules) under
-      the drafts directory, show them, and let the user edit them. Then
+      If this worker runs in its own git worktree separate from the teamspace repo, also propose
+      `herdr-graph plan --json seat override <seat> --cwd <path>` so future relaunches start in
+      that worktree.
+   3. Instruction drafts (optional on Day 1 if the user wants to adopt structure first). Write
+      `AGENTS.md` (the role) and `rules/<name>.md` (standing rules) under the drafts directory,
+      show them, and let the user edit them. Then
       `herdr-graph plan --json instructions set seat <seat> AGENTS.md --from <draft>`.
       A rule shared by several seats of the space goes to
       `herdr-graph plan --json instructions set teamspace <ts> rules/<name>.md --from <draft>`.
@@ -57,9 +70,11 @@ Bring one live session under the graph. Nothing is relaunched. Every change is a
       with the evidence quoted (message ids, transcript lines). A `main` or `mod` tab label is
       supporting evidence only. The graph refuses cyclic chains; do not work around a refusal.
 
-4. Finish. Tell the user the adopted agent picks up graph instructions at its next `/seat`
-   (prompted by its seat-channel invitation or its next SessionStart). Thread memberships are kept
-   as they are. List them for information only; do not record them as graph participation.
+4. Finish. Tell the user the adopted agent does not auto-reload mid-session: it picks up graph
+   instructions right away if they run `/seat` in that tab, or automatically at its next
+   SessionStart (`/clear`, restart, or compaction). Mention they can verify loaded instructions
+   anytime with `herdr-graph instructions stack <seat>`. Thread memberships are kept as they are.
+   List them for information only; do not record them as graph participation.
 
 ## Rules
 

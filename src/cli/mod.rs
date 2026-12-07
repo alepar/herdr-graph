@@ -238,4 +238,30 @@ mod tests {
         assert!(Cli::try_parse_from(["herdr-graph", "log", "--since", "nonsense"]).is_err());
         assert!(Cli::try_parse_from(["herdr-graph", "sessions", "--since", "nonsense"]).is_err());
     }
+
+    #[test]
+    fn help_texts_surface_plan_verbs_and_hide_internal_stubs() {
+        let mut cmd = Cli::command();
+        let top = cmd.render_help().to_string();
+        assert!(
+            !top.contains("session-report"),
+            "internal hook hidden: {top}"
+        );
+        assert!(!top.contains("  content "), "removed stub hidden: {top}");
+
+        let plan_help = cmd
+            .find_subcommand_mut("plan")
+            .unwrap()
+            .render_help()
+            .to_string();
+        assert!(plan_help.contains("teamspace"), "{plan_help}");
+        assert!(plan_help.contains("release"), "{plan_help}");
+
+        let undo_help = cmd
+            .find_subcommand_mut("undo")
+            .unwrap()
+            .render_help()
+            .to_string();
+        assert!(undo_help.contains("plan undo"), "{undo_help}");
+    }
 }

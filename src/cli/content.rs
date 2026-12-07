@@ -7,6 +7,7 @@ use std::process::ExitCode;
 #[derive(Subcommand, Debug)]
 pub enum Commands {
     /// Removed: see the guidance printed when run.
+    #[command(hide = true)]
     Content {
         #[command(subcommand)]
         action: ContentAction,

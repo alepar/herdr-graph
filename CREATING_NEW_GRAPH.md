@@ -63,7 +63,7 @@ Factory-wide rules
   + explicit seat overrides
 ```
 
-This is a recommended composition convention, not an existing automatic instruction renderer. The instance-specific part answers: which project/feature, who coordinates it, what is authorized, which threads to use, and where its work/evidence live. Keep task progress in Beads and knowledge in the project's existing knowledge system.
+`herdr-graph seat --instructions` and the SessionStart hook render this committed instruction stack automatically (capped at 9000 bytes in the hook; `herdr-graph instructions stack <seat>` shows what is loaded vs stale). Project- and instance-specific details still live in the instruction files: which project/feature, who coordinates it, what is authorized, which threads to use, and where its work/evidence live. Keep task progress in Beads and knowledge in the project's existing knowledge system.
 
 `/seat` exposes live references to reusable template records/instructions, every participating application's member specialization/responsibility, application records, the seat record/context and scoped rules. It does not interpolate project names or produce a semantic brief. New reusable members keep specialization in the template; legacy inline members retain initial member-AGENTS copying into seat context. Existing context files are preserved.
 

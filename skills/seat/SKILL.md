@@ -28,7 +28,9 @@ Find out who you are in the graph, then read what applies to you.
      exactly as printed. If they agree to the proposal, relay their answer:
      `herdr-graph apply <plan_id> --confirm <hash> --confirmed-by user-relay`
      (use the proposal's own `plan_id` and `hash`). Never apply a proposal without the user's
-     explicit yes. If they decline, stop and tell them what is unresolved.
+     explicit yes. If `apply` exits with status `3`, the operation was admitted and is still
+     running in the background — do not re-apply; check it with `herdr-graph op <op>`. If they
+     decline, stop and tell them what is unresolved.
    - In a pane graph does not manage yet, the proposal adopts your own tab (`seat adopt <tab>`: no new
      tab, no new agent, nothing relaunched) or, when your workspace is not a teamspace yet, the workspace
      first (`teamspace adopt <workspace>`). After the user applies a workspace adoption, run `/seat`
@@ -44,7 +46,9 @@ Find out who you are in the graph, then read what applies to you.
    If `reports` is non-empty, you are the manager of those seats: listen for, detect and unblock their
    lifecycle issues — their environment, conflicts with peer agents, and their own ability to operate
    (usage limits, trust prompts). If `is_node_manager` is true, you are the node manager: follow
-   `node_manager_duties` as part of your instructions.
+   `node_manager_duties` as part of your instructions. Use `herdr-graph status`, `herdr-graph doctor`,
+   `herdr-graph roster --live`, and `herdr-graph ops --unresolved` to check daemon health, held seats,
+   stale instructions, and stuck operations.
 
 4. Handle `pending_invitations`. Each entry names a `thread` and its `constraint`; herdr-threads owns
    acceptance.

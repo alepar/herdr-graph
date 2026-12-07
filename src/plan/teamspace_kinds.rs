@@ -187,10 +187,17 @@ impl OrgKind for TeamspaceRetire {
             ));
         }
         effects.extend(reparent_effects(cx.tree, &retiring)?);
+        let mut warnings = Vec::new();
+        if crate::plan::release::is_adopted(cx.tree, &ts.rec.id.to_any())? {
+            warnings.push(format!(
+                "teamspace {} was adopted: retire CLOSES the entire Herdr workspace (including unadopted tabs); to stop managing it without closing anything, use `herdr-graph plan teamspace release {}` instead",
+                ts.rec.name, ts.rec.name
+            ));
+        }
         Ok(PlanBody {
             effects,
             relied_on,
-            warnings: vec![],
+            warnings,
             repair_required: None,
             summary: format!("retire teamspace {}", ts.rec.name),
         })

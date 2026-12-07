@@ -20,6 +20,7 @@ pub const HOOK_CALL_TIMEOUT: Duration = Duration::from_secs(1);
 #[derive(Subcommand, Debug)]
 pub enum Commands {
     /// Report a native session from a harness hook.
+    #[command(hide = true)]
     SessionReport {
         #[arg(long)]
         from_hook: String,

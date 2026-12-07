@@ -60,6 +60,11 @@ impl LiveAdoptions {
     }
 }
 
+/// Whether `id` (a seat or teamspace) has a live (not yet undone/released) `Adopt` action.
+pub(crate) fn is_adopted(tree: &dyn TreeRead, id: &AnyId) -> Result<bool, StoreError> {
+    Ok(LiveAdoptions::load(tree)?.contains(id))
+}
+
 /// A release supersedes the live adopt action of what it releases: the action takes this op into `undone_by`,
 /// so it leaves the undo list and a direct undo is refused as already undone. When the release is an undo of
 /// that very action, `finalize` finds the op already there.
@@ -975,5 +980,43 @@ mod tests {
             .collect();
         assert_eq!(live.len(), 1);
         assert_ne!(live[0].id, released);
+    }
+
+    #[test]
+    fn retiring_adopted_seat_or_teamspace_warns_to_use_release() {
+        let (fx, _) = adopted_ts(true);
+        // Add a second live seat so `legacy` isn't blocked as the node manager when retiring.
+        committed(&apply(
+            &fx,
+            &plan(&fx, "teamspace create other").unwrap(),
+            &[],
+        ));
+        committed(&apply(
+            &fx,
+            &plan(&fx, "seat create keeper --teamspace other").unwrap(),
+            &[],
+        ));
+        adopt_seat(&fx);
+        let sp = plan(&fx, "seat retire legacy").unwrap();
+        assert!(
+            sp.plan
+                .warnings
+                .iter()
+                .any(|w| w.contains("plan seat release legacy") && w.contains("CLOSES")),
+            "expected release warning on adopted seat retire: {:?}",
+            sp.plan.warnings
+        );
+        let tp = plan(&fx, "teamspace retire legacy").unwrap();
+        assert!(
+            tp.plan
+                .warnings
+                .iter()
+                .any(|w| w.contains("plan teamspace release legacy") && w.contains("CLOSES")),
+            "expected release warning on adopted teamspace retire: {:?}",
+            tp.plan.warnings
+        );
+        // Graph-created seat gets no adoption release warning.
+        let created_ts = plan(&fx, "teamspace retire other");
+        assert!(created_ts.is_err(), "keeper is node manager");
     }
 }

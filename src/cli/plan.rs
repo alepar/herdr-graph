@@ -15,9 +15,28 @@ pub const EXIT_ALREADY_APPLIED: u8 = 4;
 use std::io::{BufRead, IsTerminal, Write};
 use std::process::ExitCode;
 
+/// Concise summary of plan commands shown by `herdr-graph plan --help`.
+pub const PLAN_AFTER_HELP: &str = "\
+Plan commands:
+  teamspace     create | rename | retire | resurrect | adopt | release
+  seat          create | activate | deactivate | rename | retire | resurrect | override | adopt | release
+  clone         add | retire | purge
+  instructions  set | clear <global|teamspace|seat> [<target>] <file> [--from <path>]
+  manager       set | clear <seat|teamspace> [<manager-seat>]
+  node-manager  set <seat>
+  participation join | leave <seat> <thread>
+  template      create | edit | copy <name> [--from <file.toml>]
+  application   apply | retire <name> ...
+  undo          <action-id>
+  threads       reconnect --from <old> --to <new> --head <oid>
+
+Notes:
+  To stop managing an adopted tab or workspace without closing it, use `release` (not `retire`).";
+
 #[derive(Subcommand, Debug)]
 pub enum Commands {
     /// Build a plan for a change (e.g. `plan seat create foreman`).
+    #[command(after_help = PLAN_AFTER_HELP)]
     Plan {
         #[arg(long)]
         json: bool,
@@ -193,6 +212,9 @@ fn report_apply(result: &Value) -> anyhow::Result<ExitCode> {
     print_if_still_running(op, state);
     if let Some(c) = result["commit"].as_str() {
         println!("commit {c}");
+    }
+    if let Some(hint) = result["next_hint"].as_str() {
+        println!("{hint}");
     }
     if let Some(r) = result.get("rejection").filter(|r| r.is_object()) {
         println!(

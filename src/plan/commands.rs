@@ -352,6 +352,13 @@ pub fn op_result(deps: &PlanDeps, op: &OpId) -> Result<Value, CommandError> {
         if let Some(a) = row.action {
             v["action"] = json!(a);
         }
+        if row.state == OpState::Committed
+            && row.request.kind == crate::model::change::RequestKind::SeatAdopt
+        {
+            v["next_hint"] = json!(
+                "Adopted seat: run /seat in that tab (or wait for its next SessionStart) to load graph instructions."
+            );
+        }
         return Ok(v);
     }
     let state = deps.writer.status(op).map_err(writer_err)?;

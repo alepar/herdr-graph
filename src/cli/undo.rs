@@ -12,9 +12,12 @@ use std::io::{BufRead, IsTerminal, Write};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+pub const UNDO_AFTER_HELP: &str = "To undo a specific older action (or from an agent session), list candidates with `herdr-graph undo --list` and run `herdr-graph plan undo <action-id>`.";
+
 #[derive(Subcommand, Debug)]
 pub enum Commands {
     /// Undo the most recent undoable action, or list candidates.
+    #[command(after_help = UNDO_AFTER_HELP)]
     Undo {
         #[arg(long)]
         list: bool,

@@ -532,10 +532,17 @@ impl OrgKind for SeatRetire {
             .collect();
         effects.splice(1..1, clones);
         effects.extend(reparent_effects(cx.tree, std::slice::from_ref(&f.rec.id))?);
+        let mut warnings = Vec::new();
+        if crate::plan::release::is_adopted(cx.tree, &f.rec.id.to_any())? {
+            warnings.push(format!(
+                "seat {} was adopted: retire CLOSES its Herdr tab; to stop managing it without closing anything, use `herdr-graph plan seat release {}` instead",
+                f.rec.name, f.rec.name
+            ));
+        }
         Ok(PlanBody {
             effects,
             relied_on: vec![rev_of(f.rec.id.clone(), f.rec.rev)],
-            warnings: vec![],
+            warnings,
             repair_required: None,
             summary: format!("retire seat {}", f.rec.name),
         })

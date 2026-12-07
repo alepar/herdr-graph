@@ -22,16 +22,20 @@ Organizational changes are never made directly. They go plan, user confirmation,
    such plans are refused. To hand the role on, plan `node-manager set <seat>` first.
 2. Show the plan to the user verbatim: the `rendered` text, including warnings and any diff.
    Do not paraphrase it and do not shorten it.
-3. Show this plan to the user, then run
+3. Wait for the user's explicit yes — never assume approval and never rely solely on a harness ask
+   rule (some harnesses and modes do not prompt). Only after their explicit yes, run
    `herdr-graph apply <plan_id> --confirm <hash> --confirmed-by user-relay`
-   with the `plan_id` and `hash` from the plan you showed; the harness asks the user to approve it
-   in its own prompt. Tell the user to check that the plan hash in that prompt matches the hash
-   printed above the diff. If the graph
-   changed in the meantime the apply is rejected as stale: build a new plan and show it again.
-   Never apply without showing the plan first, and never look for a way around the prompt.
-4. `herdr-graph undo` reverts the last action. The user runs it, not you. `[y/n]` prompts
-   refuse to run when `CLAUDE_CODE_SESSION_ID`, `CODEX_SESSION_ID`, `CODEX_THREAD_ID` or
-   `HERDR_GRAPH_SEAT` is set: they print the plan and the apply hint instead.
+   with the `plan_id` and `hash` from the plan you showed. When the harness asks the user to approve it
+   in its own prompt, tell them to check that the plan hash in that prompt matches the hash printed
+   above the diff. If the graph changed in the meantime the apply is rejected as
+   stale: build a new plan and show it again. Never apply without showing the plan and getting
+   explicit approval first, and never look for a way around the prompt.
+4. Undo: `herdr-graph undo` is for a human in a terminal (it lists recent actions and prompts
+   `[y/n]`). When asked to undo an action, inspect candidates with `herdr-graph undo --list`
+   (or `--json`), then propose `herdr-graph plan --json undo <act>` through the same
+   show → explicit yes → apply flow above. `[y/n]` prompts refuse to run when
+   `CLAUDE_CODE_SESSION_ID`, `CODEX_SESSION_ID`, `CODEX_THREAD_ID` or `HERDR_GRAPH_SEAT` is set:
+   they print the plan and the apply hint instead.
 
 ### How strong the approval is
 
@@ -96,10 +100,28 @@ Team members use typed `seat_template` IDs and `responsibility` to specialize re
 definitions create independent seats; explicit member mappings select actual seat reuse.
 Operational duties use `--system-duty`; legacy `--role` remains accepted.
 
-## Finding things
+## Monitoring & inspection
 
-`herdr-graph show <id|path>`, `herdr-graph list [teamspaces|seats|clones|applications|templates]`
-and `herdr-graph path <id>` read the committed graph without a daemon.
+Read-only views (most work without a daemon; `--live` and `ops` talk to the daemon and exit 5 if it is down):
+
+- `herdr-graph status` — daemon health, pending reconciler effects, `restart_held` / `resurrect_held` seats.
+- `herdr-graph doctor` — installation check, herdr-threads 3.6.0+ connection, instruction file hygiene, harness gate.
+- `herdr-graph roster [<scope>] [--all] [--live [--unmanaged]] [--json]` — full org view with pane bindings, occupants, threads state, instruction loaded status, and unmanaged Herdr tabs (`--live --unmanaged`).
+- `herdr-graph instructions stack <seat> [--clone <c>] [--json]` — exact committed instruction parts, 9000-byte hook cap fit, and whether each clone is `current`, `stale`, or `unknown`.
+- `herdr-graph log [<scope>] [--since <t>] [--limit N] [--json]` — committed graph history (use `ops` for in-flight, rejected, or failed operations).
+- `herdr-graph sessions [<scope> | clone <c>] [--since <t>] [--limit N] [--json]` — native agent sessions and transcript paths.
+- `herdr-graph who <pane|id>` — resolve which graph object a Herdr pane or id belongs to.
+- `herdr-graph show <id|path>`, `herdr-graph list [teamspaces|seats|clones|applications|templates]`, and `herdr-graph path <id>` — direct committed record reads.
+
+## Exit codes
+
+- `0`: success.
+- `1`: error, rejection, or failure.
+- `2`: no instance configured, not inside a Herdr pane, or usage error.
+- `3`: still running — `apply` was admitted and is finishing in the background. Do **not** re-apply; check progress with `herdr-graph op <op>`.
+- `4`: plan was already applied (`apply` only).
+- `5`: graph daemon unavailable (not running or still starting) — report to the user or retry later.
+- `6`: graph integrity error (not transient) — report to the node manager or user.
 
 ## Beads labels
 
