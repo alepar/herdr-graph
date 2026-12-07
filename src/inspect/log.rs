@@ -1,6 +1,6 @@
 //! The `log` view (spec §2.4): which commits of `main` match a scope, a requester and the noise filter, and
 //! how a matching commit is shown.
-use crate::inspect::output::View;
+use crate::inspect::output::{View, fmt_utc_min, serde_word};
 use crate::inspect::scope::{Scope, ScopePaths};
 use crate::model::action::ActionRecord;
 use crate::model::change::{Category, RequestKind};
@@ -108,7 +108,10 @@ impl LogQuery {
             .map(|a| &a.object)
             .chain(action.retired.iter());
         for id in named {
-            if self.scope.contains_object_at(&tree, fallback, id)? {
+            if self
+                .scope
+                .contains_object_with_paths(&tree, fallback, paths, id)?
+            {
                 return Ok(true);
             }
         }
@@ -124,21 +127,50 @@ impl LogQuery {
     pub fn run(&self, walker: &HistoryWalker<'_>) -> Result<(LogView, Vec<String>), StoreError> {
         let store = walker.store();
         let mut kept: Vec<Change> = Vec::new();
+        let global_paths = matches!(self.scope, Scope::Global).then(Scope::global_paths);
+        let mut cached_paths: Option<ScopePaths> = None;
         let scan = walker.walk(|c| {
             if kept.len() >= self.limit {
                 return ControlFlow::Break(());
             }
-            if self.since.is_some_and(|s| c.at < s) {
-                return ControlFlow::Continue(());
-            }
-            match self.matches(store, c) {
-                Ok(true) => kept.push(c.clone()),
-                Ok(false) => {}
-                Err(_) => {
-                    let mut c = c.clone();
-                    c.malformed.push(Malformed::Tree);
-                    kept.push(c);
+            let skip = self.since.is_some_and(|s| c.at < s) || !self.passes_filters(c);
+            if !skip {
+                match &self.scope {
+                    Scope::Instance => kept.push(c.clone()),
+                    Scope::Global => {
+                        let gp = global_paths.as_ref().expect("set for Scope::Global");
+                        match self.matches_scope(store, c, gp) {
+                            Ok(true) => kept.push(c.clone()),
+                            Ok(false) => {}
+                            Err(_) => {
+                                let mut c = c.clone();
+                                c.malformed.push(Malformed::Tree);
+                                kept.push(c);
+                            }
+                        }
+                    }
+                    Scope::Teamspace(_) | Scope::Seat(_) | Scope::Clone(_) => {
+                        let resolved = match &cached_paths {
+                            Some(p) => Ok(p),
+                            None => match self.scope.paths_at(&store.at(&c.commit)) {
+                                Ok(p) => Ok(&*cached_paths.insert(p)),
+                                Err(e) => Err(e),
+                            },
+                        };
+                        match resolved.and_then(|p| self.matches_scope(store, c, p)) {
+                            Ok(true) => kept.push(c.clone()),
+                            Ok(false) => {}
+                            Err(_) => {
+                                let mut c = c.clone();
+                                c.malformed.push(Malformed::Tree);
+                                kept.push(c);
+                            }
+                        }
+                    }
                 }
+            }
+            if touches_scope_structure(&self.scope, &c.paths) {
+                cached_paths = None;
             }
             if kept.len() >= self.limit {
                 ControlFlow::Break(())
@@ -306,32 +338,45 @@ fn requester_view(o: &OperationRecord) -> RequesterView {
     }
 }
 
+fn touches_scope_structure(scope: &Scope, paths: &[crate::ports::store::RepoPath]) -> bool {
+    match scope {
+        Scope::Instance | Scope::Global => false,
+        Scope::Teamspace(_) | Scope::Seat(_) => paths.iter().any(|p| {
+            let s = p.as_str();
+            s.ends_with("/teamspace.toml") || s.ends_with("/seat.toml")
+        }),
+        Scope::Clone(_) => paths.iter().any(|p| {
+            let s = p.as_str();
+            s.ends_with("/teamspace.toml")
+                || s.ends_with("/seat.toml")
+                || s.ends_with("/clone.toml")
+        }),
+    }
+}
+
 fn kind_word(id: &AnyId) -> String {
-    crate::inspect::roster::serde_word(&id.kind())
+    serde_word(&id.kind())
 }
 
 /// The object's name in the commit's tree (else the parent's, for an object the commit deleted); its id when
 /// it has no name or cannot be read: a name is decoration and never fails the log.
 fn object_name(tree: &dyn TreeRead, fallback: Option<&dyn TreeRead>, id: &AnyId) -> String {
-    use crate::model::{
-        application::ApplicationRecord, clone::CloneRecord, seat::SeatRecord,
-        teamspace::TeamspaceRecord, template::TemplateRecord,
-    };
+    #[derive(serde::Deserialize)]
+    struct Named {
+        name: String,
+    }
+    if !matches!(
+        id.kind(),
+        IdKind::Teamspace | IdKind::Seat | IdKind::Clone | IdKind::Template | IdKind::Application
+    ) {
+        return id.to_string();
+    }
     for t in std::iter::once(tree).chain(fallback) {
         let Ok(Some(loc)) = crate::store::layout::locate(t, id) else {
             continue;
         };
-        let p = &loc.record_path;
-        let name = match id.kind() {
-            IdKind::Teamspace => read_toml::<TeamspaceRecord>(t, p).map(|r| r.map(|r| r.name)),
-            IdKind::Seat => read_toml::<SeatRecord>(t, p).map(|r| r.map(|r| r.name)),
-            IdKind::Clone => read_toml::<CloneRecord>(t, p).map(|r| r.map(|r| r.name)),
-            IdKind::Template => read_toml::<TemplateRecord>(t, p).map(|r| r.map(|r| r.name)),
-            IdKind::Application => read_toml::<ApplicationRecord>(t, p).map(|r| r.map(|r| r.name)),
-            _ => return id.to_string(),
-        };
-        if let Ok(Some(n)) = name {
-            return n;
+        if let Ok(Some(n)) = read_toml::<Named>(t, &loc.record_path) {
+            return n.name;
         }
     }
     id.to_string()
@@ -343,7 +388,7 @@ impl View for LogView {
             out.push_str("no matching changes\n");
         }
         for r in &self.rows {
-            out.push_str(&r.at.format("%Y-%m-%d %H:%MZ").to_string());
+            out.push_str(&fmt_utc_min(&r.at));
             out.push_str(&format!(
                 "  {}  {}  {}",
                 r.op.as_ref().map_or("-".to_owned(), |o| o.to_string()),
@@ -364,10 +409,7 @@ impl View for LogView {
                 if let Some(who) = who {
                     out.push_str(&format!("  by {who}"));
                     if let Some(c) = &r.confirmation {
-                        out.push_str(&format!(
-                            " ({})",
-                            crate::inspect::roster::serde_word(&c.mode)
-                        ));
+                        out.push_str(&format!(" ({})", serde_word(&c.mode)));
                     }
                 }
             }
@@ -1051,5 +1093,27 @@ mod tests {
     fn native_session_kind_is_the_serde_word() {
         let id = crate::model::ids::NsId::new().to_any();
         assert_eq!(kind_word(&id), "native_session");
+    }
+
+    #[test]
+    fn cached_paths_invalidate_across_seat_rename() {
+        let mut w = world();
+        w.fx.put_file(rp("teamspaces/alpha/seats/a/notes.md"), b"1".to_vec());
+        let old_folder = op_commit(&mut w.fx, RequestKind::SeatOverride, human());
+        // Skipped by --since / bookkeeping or kept: rename_seat moves `a` to `a-renamed`.
+        w.fx.rename_seat(&w.a, "a-renamed");
+        let renamed = op_commit(&mut w.fx, RequestKind::SeatRename, human());
+        w.fx.put_file(
+            rp("teamspaces/alpha/seats/a-renamed/notes.md"),
+            b"2".to_vec(),
+        );
+        let new_folder = op_commit(&mut w.fx, RequestKind::SeatOverride, human());
+        // A bookkeeping commit touching nothing structural does not corrupt the cache.
+        w.fx.put_file(rp("rules/b.md"), b"x".to_vec());
+        op_commit(&mut w.fx, RequestKind::Bookkeeping, Requester::default());
+        let got = rows(&w.fx, &query(Scope::Seat(w.a.clone())));
+        assert!(got.contains(&new_folder.0), "{got:?}");
+        assert!(got.contains(&renamed.0), "{got:?}");
+        assert!(got.contains(&old_folder.0), "{got:?}");
     }
 }

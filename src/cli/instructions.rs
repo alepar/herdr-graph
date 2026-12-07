@@ -86,17 +86,9 @@ fn stack(
     out: &mut dyn std::io::Write,
     err: &mut dyn std::io::Write,
 ) -> anyhow::Result<()> {
-    use crate::inspect::scope::{AllowClone, Scope, ScopeArg};
+    use crate::inspect::scope::Scope;
     let head = crate::inspect::pin_head(store)?;
-    let words = |kind: &str, name: &str| vec![kind.to_owned(), name.to_owned()];
-    let Scope::Seat(seat_id) = Scope::resolve(
-        &ScopeArg::parse(&words("seat", seat), AllowClone::No)?,
-        store,
-        &head,
-    )?
-    else {
-        unreachable!("a seat word resolves to a seat scope")
-    };
+    let seat_id = Scope::resolve_seat(seat, store, &head)?;
     let clone_id = match clone {
         None => None,
         Some(c) => Some(seat_clone(store, &head, &seat_id, c)?),

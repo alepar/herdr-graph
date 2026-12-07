@@ -1,7 +1,6 @@
 //! The `sessions` view (spec §2.5): a flat, newest-first list of every native session in scope.
 use crate::inspect::inventory::{Inventory, TranscriptRef};
-use crate::inspect::output::View;
-use crate::inspect::scope::Scope;
+use crate::inspect::output::{View, fmt_utc_min, serde_word};
 use crate::model::harness::Harness;
 use crate::model::native_session::SessionEndReason;
 use crate::model::{NsId, Timestamp};
@@ -51,27 +50,17 @@ fn obj(id: &impl ToString, name: &str, lifecycle: impl Serialize) -> ObjRef {
     ObjRef {
         id: id.to_string(),
         name: name.to_owned(),
-        lifecycle: word(&lifecycle),
-    }
-}
-
-/// The serde (snake_case) word of a unit enum value.
-fn word(v: &impl Serialize) -> String {
-    match serde_json::to_value(v) {
-        Ok(serde_json::Value::String(s)) => s,
-        Ok(other) => other.to_string(),
-        Err(_) => String::new(),
+        lifecycle: serde_word(&lifecycle),
     }
 }
 
 pub struct SessionsQuery {
-    pub scope: Scope,
     pub since: Option<Timestamp>,
     pub limit: usize,
 }
 
 pub fn build(inv: &Inventory, q: &SessionsQuery) -> SessionsView {
-    let mut rows = Vec::new();
+    let mut refs = Vec::new();
     for (t, s, c) in inv.clones() {
         if c.tombstone {
             continue;
@@ -80,8 +69,22 @@ pub fn build(inv: &Inventory, q: &SessionsQuery) -> SessionsView {
             if q.since.is_some_and(|since| e.session.started < since) {
                 continue;
             }
+            refs.push((t, s, c, e));
+        }
+    }
+    refs.sort_by(|a, b| {
+        b.3.session
+            .started
+            .cmp(&a.3.session.started)
+            .then_with(|| a.3.session.id.cmp(&b.3.session.id))
+    });
+    let total = refs.len();
+    refs.truncate(q.limit);
+    let rows = refs
+        .into_iter()
+        .map(|(t, s, c, e)| {
             let n = &e.session;
-            rows.push(SessionRow {
+            SessionRow {
                 ns: n.id.clone(),
                 native_session_id: n.native_session_id.clone(),
                 harness: n.harness,
@@ -94,25 +97,14 @@ pub fn build(inv: &Inventory, q: &SessionsQuery) -> SessionsView {
                 clone: obj(&c.record.id, &c.record.name, c.record.lifecycle),
                 transcript: e.transcript.clone(),
                 cwd: n.cwd.clone(),
-            });
-        }
-    }
-    rows.sort_by(|a, b| {
-        b.started
-            .cmp(&a.started)
-            .then_with(|| a.ns.to_string().cmp(&b.ns.to_string()))
-    });
-    let total = rows.len();
-    rows.truncate(q.limit);
+            }
+        })
+        .collect();
     SessionsView {
         tombstones: inv.tombstones,
         total,
         rows,
     }
-}
-
-fn when(t: &Timestamp) -> String {
-    t.format("%Y-%m-%d %H:%MZ").to_string()
 }
 
 impl SessionRow {
@@ -148,11 +140,11 @@ impl View for SessionsView {
         )
         .chain(self.rows.iter().map(|r| {
             [
-                when(&r.started),
-                r.ended.as_ref().map_or("-".into(), when),
-                r.end_reason.as_ref().map_or("-".into(), word),
+                fmt_utc_min(&r.started),
+                r.ended.as_ref().map_or("-".into(), fmt_utc_min),
+                r.end_reason.as_ref().map_or("-".into(), serde_word),
                 r.path_column(),
-                word(&r.harness),
+                serde_word(&r.harness),
                 r.ns.to_string(),
                 r.native_session_id.clone(),
                 r.transcript
@@ -204,19 +196,19 @@ mod tests {
     use super::*;
     use crate::inspect::fixture::{Fx, session, ts};
     use crate::inspect::pin_head;
+    use crate::inspect::scope::Scope;
     use crate::model::{CloneLifecycle, Lifecycle};
 
-    fn q(scope: Scope) -> SessionsQuery {
+    fn q() -> SessionsQuery {
         SessionsQuery {
-            scope,
             since: None,
             limit: 50,
         }
     }
 
-    fn run(fx: &Fx, query: &SessionsQuery) -> SessionsView {
+    fn run(fx: &Fx, scope: Scope, query: &SessionsQuery) -> SessionsView {
         let head = pin_head(&fx.store).unwrap();
-        let inv = Inventory::load(&fx.store, &head, &query.scope).unwrap();
+        let inv = Inventory::load(&fx.store, &head, &scope).unwrap();
         build(&inv, query)
     }
 
@@ -244,7 +236,7 @@ mod tests {
         fx.clone_rec(&st, "c1", CloneLifecycle::Active, vec![a, old], None);
         fx.clone_rec(&st, "c2", CloneLifecycle::Active, vec![b, new], None);
         fx.commit("c");
-        let v = run(&fx, &q(Scope::Instance));
+        let v = run(&fx, Scope::Instance, &q());
         let got: Vec<_> = v.rows.iter().map(|r| r.ns.to_string()).collect();
         assert_eq!(got, expect);
         assert_eq!(v.total, 4);
@@ -258,7 +250,7 @@ mod tests {
         let s = session(Harness::Codex, "n1", "2026-10-01T00:00:00Z", None, None);
         fx.clone_rec(&ast, "old", CloneLifecycle::Retired, vec![s], None);
         fx.commit("c");
-        let v = run(&fx, &q(Scope::Instance));
+        let v = run(&fx, Scope::Instance, &q());
         assert_eq!(v.rows.len(), 1);
         let r = &v.rows[0];
         assert_eq!(
@@ -313,7 +305,7 @@ mod tests {
         );
         fx.commit("c");
         let natives = |s: Scope| -> Vec<String> {
-            run(&fx, &q(s))
+            run(&fx, s, &q())
                 .rows
                 .iter()
                 .map(|r| r.native_session_id.clone())
@@ -352,14 +344,14 @@ mod tests {
             None,
         );
         fx.commit("c");
-        let v = run(&fx, &q(Scope::Instance));
+        let v = run(&fx, Scope::Instance, &q());
         let srcs: Vec<_> = v
             .rows
             .iter()
             .map(|r| {
                 r.transcript
                     .as_ref()
-                    .map(|t| (t.path.display().to_string(), word(&t.source)))
+                    .map(|t| (t.path.display().to_string(), serde_word(&t.source)))
             })
             .collect();
         assert_eq!(
@@ -398,8 +390,8 @@ mod tests {
         fx.commit("c");
         let v = run(
             &fx,
+            Scope::Instance,
             &SessionsQuery {
-                scope: Scope::Instance,
                 since: Some(ts("2026-11-02T00:00:00Z")),
                 limit: 1,
             },
@@ -410,7 +402,7 @@ mod tests {
         let mut text = String::new();
         v.render_text(&mut text);
         assert!(text.contains("showing 1 of 2; use --limit"), "{text}");
-        let all = run(&fx, &q(Scope::Instance));
+        let all = run(&fx, Scope::Instance, &q());
         let mut text = String::new();
         all.render_text(&mut text);
         assert!(!text.contains("showing"), "{text}");
@@ -438,12 +430,12 @@ mod tests {
         );
         fx.clone_rec(&s2, "other", CloneLifecycle::Active, vec![], None);
         fx.commit("c");
-        let v = run(&fx, &q(Scope::Seat(s1)));
+        let v = run(&fx, Scope::Seat(s1), &q());
         assert_eq!((v.tombstones, v.rows.len()), (1, 1));
         let mut text = String::new();
         v.render_text(&mut text);
         assert!(text.contains("tombstones in scope: 1"), "{text}");
-        let v = run(&fx, &q(Scope::Seat(s2)));
+        let v = run(&fx, Scope::Seat(s2), &q());
         assert_eq!((v.tombstones, v.rows.len()), (0, 0));
         let mut text = String::new();
         v.render_text(&mut text);

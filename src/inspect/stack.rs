@@ -17,22 +17,24 @@ use crate::bootstrap::instructions::{
 use crate::inspect::harness_files::{HarnessFile, HarnessName, UserDirs, discover};
 use crate::inspect::inventory::Inventory;
 use crate::inspect::loaded;
-use crate::inspect::output::{InstructionsStatus, InstructionsView, View};
-use crate::inspect::roster::instructions_text;
+use crate::inspect::output::{InstructionsView, View, fmt_utc_hm, serde_word, short_hash};
 use crate::inspect::scope::Scope;
 use crate::model::effective::resolve_in;
 use crate::model::harness::Harness;
 use crate::model::launch::resolve_cwd;
 use crate::model::{CloneId, CloneLifecycle, CommitId, Lifecycle, SeatId};
-use crate::ports::store::RepoPath;
+use crate::ports::store::{RepoPath, StoreError};
 use crate::store::GitStore;
 use crate::store::history::{HistoryWalker, Touch};
 use crate::store::instruction_source::InstructionError;
 use crate::store::tree::CommitView;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
+
+/// One batched `last_touches` call, on the caller's walker and cap.
+type HistoryLookup<'a> = dyn Fn(&[RepoPath]) -> Result<BTreeMap<RepoPath, Touch>, StoreError> + 'a;
 
 pub const HARNESS_FILES_NOTE: &str = "present, not necessarily loaded";
 
@@ -114,7 +116,7 @@ fn build_with(
     clone: Option<&CloneId>,
     user: &UserDirs,
     instance: &Path,
-    lookup: &loaded::HistoryLookup<'_>,
+    lookup: &HistoryLookup<'_>,
 ) -> anyhow::Result<StackView> {
     let inv = Inventory::load(store, at, &Scope::Seat(seat.clone()))?;
     let (ts, entry) = inv
@@ -149,37 +151,46 @@ fn build_with(
     let harness_files = discover(&cwd, user);
 
     let rendered = render_instructions(&tree, at, seat);
-    let history = loaded::HistoryPaths::default();
+    let head_delivery = rendered
+        .as_ref()
+        .ok()
+        .map(loaded::HeadDelivery::from_rendered);
+    let mut history_paths = BTreeSet::new();
     if let Ok(r) = &rendered {
-        history.add(&manifest_paths(r)?);
+        for p in &r.parts {
+            history_paths.insert(RepoPath::new(&p.path)?);
+        }
     }
     let kept: Vec<_> = entry
         .clones
         .iter()
         .filter(|c| clone.is_none_or(|id| c.record.id == *id))
         .collect();
-    let view_of = |c: &&crate::inspect::inventory::CloneEntry,
-                   touches: &dyn Fn(&[RepoPath]) -> BTreeMap<RepoPath, Touch>| {
-        match &rendered {
-            Err(e) => InstructionsView::error(e.to_string()),
-            Ok(head) => loaded::clone_view(
-                store,
-                &c.record.id,
-                c.record
-                    .occupant
-                    .as_ref()
-                    .and_then(|_| c.current())
-                    .map(|e| e.session.native_session_id.as_str()),
-                head,
-                touches,
-            ),
-        }
-    };
-    let mut views: Vec<InstructionsView> = kept
+    let mut compared: Vec<Option<loaded::ComparedInstructions>> = kept
         .iter()
-        .map(|c| view_of(c, &history.recorder()))
+        .map(|c| {
+            head_delivery.as_ref().map(|hd| {
+                let cmp = loaded::compare_clone(
+                    store.root(),
+                    &c.record.id,
+                    c.record
+                        .occupant
+                        .as_ref()
+                        .and_then(|_| c.current())
+                        .map(|e| e.session.native_session_id.as_str()),
+                    hd,
+                );
+                history_paths.extend(cmp.stale_paths().cloned());
+                cmp
+            })
+        })
         .collect();
-    let touches = history.resolve(lookup);
+    let touches: BTreeMap<RepoPath, Touch> = if history_paths.is_empty() {
+        BTreeMap::new()
+    } else {
+        let paths: Vec<RepoPath> = history_paths.into_iter().collect();
+        lookup(&paths).unwrap_or_default()
+    };
     let (error, parts, hook) = match &rendered {
         Err(e) => (Some(e.to_string()), vec![], None),
         Ok(r) => {
@@ -187,19 +198,25 @@ fn build_with(
             (None, parts, Some(hook))
         }
     };
-    for (c, v) in kept.iter().zip(&mut views) {
-        if v.status == InstructionsStatus::Stale {
-            *v = view_of(c, &|_| touches.clone());
-        }
-    }
     let clones = kept
         .iter()
-        .zip(views)
-        .map(|(c, instructions)| StackClone {
-            id: c.record.id.clone(),
-            name: c.record.name.clone(),
-            lifecycle: c.record.lifecycle,
-            instructions,
+        .zip(compared.iter_mut())
+        .map(|(c, cmp)| {
+            let instructions = match cmp {
+                Some(cmp) => {
+                    if !touches.is_empty() {
+                        cmp.fill_touches(&touches);
+                    }
+                    std::mem::take(&mut cmp.view)
+                }
+                None => InstructionsView::error(rendered.as_ref().unwrap_err().to_string()),
+            };
+            StackClone {
+                id: c.record.id.clone(),
+                name: c.record.name.clone(),
+                lifecycle: c.record.lifecycle,
+                instructions,
+            }
         })
         .collect();
     Ok(StackView {
@@ -218,18 +235,6 @@ fn build_with(
         imports_followed: false,
         clones,
     })
-}
-
-/// The manifest's distinct part paths, for the one batched history lookup.
-fn manifest_paths(r: &RenderedInstructions) -> anyhow::Result<Vec<RepoPath>> {
-    let mut paths: Vec<RepoPath> = Vec::new();
-    for p in &r.parts {
-        let rp = RepoPath::new(&p.path)?;
-        if !paths.contains(&rp) {
-            paths.push(rp);
-        }
-    }
-    Ok(paths)
 }
 
 fn manifest(
@@ -272,7 +277,7 @@ fn loaded_line(i: &InstructionsView) -> Option<String> {
     let rev = i.loaded_rev.as_deref()?;
     let mut line = format!(
         "loaded {} into {}",
-        &rev[..rev.len().min(12)],
+        short_hash(rev, 12),
         i.loaded_session
             .as_deref()
             .unwrap_or("session not identified")
@@ -281,21 +286,12 @@ fn loaded_line(i: &InstructionsView) -> Option<String> {
         let _ = write!(line, " via {src}");
     }
     if let Some(at) = i.loaded_at {
-        let _ = write!(line, " at {}", at.format("%H:%MZ"));
+        let _ = write!(line, " at {}", fmt_utc_hm(&at));
     }
     if !i.omitted.is_empty() {
         let _ = write!(line, "  omitted: {}", i.omitted.join(", "));
     }
     Some(line)
-}
-
-fn change_word(c: crate::inspect::output::PartChange) -> &'static str {
-    use crate::inspect::output::PartChange;
-    match c {
-        PartChange::Modified => "modified",
-        PartChange::Added => "added",
-        PartChange::Removed => "removed",
-    }
 }
 
 fn size_kb(bytes: usize) -> String {
@@ -304,11 +300,7 @@ fn size_kb(bytes: usize) -> String {
 
 fn touched(t: &Option<Touch>) -> String {
     match t {
-        Some(t) => format!(
-            "{} {}",
-            &t.commit.0[..7.min(t.commit.0.len())],
-            t.at.format("%Y-%m-%d")
-        ),
+        Some(t) => format!("{} {}", short_hash(&t.commit.0, 7), t.at.format("%Y-%m-%d")),
         None => "-".into(),
     }
 }
@@ -373,10 +365,7 @@ impl View for StackView {
                 .harnesses
                 .iter()
                 .map(|h| {
-                    let w = serde_json::to_value(h)
-                        .ok()
-                        .and_then(|v| v.as_str().map(str::to_owned))
-                        .unwrap_or_default();
+                    let w = serde_word(h);
                     if Some(*h) == own { format!("{w}*") } else { w }
                 })
                 .collect();
@@ -388,10 +377,8 @@ impl View for StackView {
                     .map_or("?".into(), |t| t.format("%Y-%m-%d %H:%M").to_string()),
                 names.join(",")
             );
-            if let Some(n) = &f.note
-                && let Ok(w) = serde_json::to_value(n)
-            {
-                let _ = write!(line, "  {}", w.as_str().unwrap_or(""));
+            if let Some(n) = &f.note {
+                let _ = write!(line, "  {}", serde_word(n));
             }
             if f.env.is_some() {
                 line.push_str("  env: inspector");
@@ -409,15 +396,15 @@ impl View for StackView {
                 "  {} ({})  {}",
                 c.name,
                 c.id,
-                instructions_text(&c.instructions)
+                c.instructions.summary_text()
             );
             if let Some(line) = loaded_line(&c.instructions) {
                 let _ = writeln!(out, "    {line}");
             }
             for p in &c.instructions.stale_parts {
-                let _ = write!(out, "    stale: {} {}", change_word(p.change), p.label);
+                let _ = write!(out, "    stale: {} {}", serde_word(&p.change), p.label);
                 if let Some(c) = &p.path_last_touched {
-                    let _ = write!(out, " (path last touched {})", &c[..c.len().min(7)]);
+                    let _ = write!(out, " (path last touched {})", short_hash(c, 7));
                 }
                 let _ = writeln!(out);
             }
@@ -429,9 +416,10 @@ impl View for StackView {
 mod tests {
     use super::*;
     use crate::inspect::fixture::Fx;
+    use crate::inspect::output::InstructionsStatus;
     use crate::model::Lifecycle;
     use crate::model::SeatId;
-    use crate::ports::store::{RepoPath, StoreError};
+    use crate::ports::store::RepoPath;
 
     fn user() -> UserDirs {
         UserDirs::default()
@@ -641,7 +629,7 @@ mod tests {
         file(&mut fx, "rules/a.md", "a2\n");
         let touched = fx.commit("rules a2");
         let at = fx.store.head().unwrap();
-        let run = |lookup: &loaded::HistoryLookup<'_>| {
+        let run = |lookup: &HistoryLookup<'_>| {
             build_with(
                 &fx.store,
                 &at,

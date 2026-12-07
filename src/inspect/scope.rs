@@ -124,23 +124,42 @@ impl Scope {
             at: at.clone(),
         };
         let target = arg.target.as_deref();
-        let instruction = |kind| resolve_scope_in(&view, kind, target, PickMode::RetiredAllowed);
         Ok(match arg.kind {
             ScopeArgKind::Instance => Scope::Instance,
             ScopeArgKind::Global => Scope::Global,
-            ScopeArgKind::Teamspace => match instruction(ScopeKind::Teamspace)? {
-                InstructionScope::Teamspace(id) => Scope::Teamspace(id),
-                _ => unreachable!("teamspace kind resolves to a teamspace"),
-            },
-            ScopeArgKind::Seat => match instruction(ScopeKind::Seat)? {
-                InstructionScope::Seat(id) => Scope::Seat(id),
-                _ => unreachable!("seat kind resolves to a seat"),
-            },
+            ScopeArgKind::Teamspace => Scope::Teamspace(resolve_teamspace_in(&view, target)?),
+            ScopeArgKind::Seat => Scope::Seat(resolve_seat_in(&view, target)?),
             ScopeArgKind::Clone => {
                 let t = target.ok_or_else(|| usage("clone needs a name or id"))?;
                 Scope::Clone(resolve_clone(&view, t)?)
             }
         })
+    }
+
+    /// Resolve a teamspace name or id at `at` (retired allowed).
+    pub fn resolve_teamspace(
+        target: &str,
+        store: &dyn Store,
+        at: &CommitId,
+    ) -> Result<TeamspaceId, InstructionError> {
+        let view = CommitView {
+            store,
+            at: at.clone(),
+        };
+        resolve_teamspace_in(&view, Some(target))
+    }
+
+    /// Resolve a seat name or id at `at` (retired allowed).
+    pub fn resolve_seat(
+        target: &str,
+        store: &dyn Store,
+        at: &CommitId,
+    ) -> Result<SeatId, InstructionError> {
+        let view = CommitView {
+            store,
+            at: at.clone(),
+        };
+        resolve_seat_in(&view, Some(target))
     }
 
     /// Whether the object is in scope. `Instance` holds everything; `Global` holds no teamspace, seat or
@@ -191,17 +210,28 @@ impl ScopePaths {
         }
         // `transcripts/<seat>/..` (legacy) or `transcripts/<slug>-<ts>/<slug>-<seat>/..` (registration).
         match (&self.seat_id, p.strip_prefix("transcripts/")) {
-            (Some(id), Some(rest)) => {
-                let tail = format!("-{id}");
-                rest.split('/')
-                    .any(|c| c == id.as_str() || c.ends_with(&tail))
-            }
+            (Some(id), Some(rest)) => rest.split('/').any(|c| {
+                c == id.as_str()
+                    || (c.len() > id.len()
+                        && c.ends_with(id.as_str())
+                        && c.as_bytes()[c.len() - id.len() - 1] == b'-')
+            }),
             _ => false,
         }
     }
 }
 
 impl Scope {
+    /// Fixed path membership of [`Scope::Global`] (independent of any tree).
+    pub fn global_paths() -> ScopePaths {
+        ScopePaths {
+            all: false,
+            exact: vec!["graph.toml".into(), "threads-namespace.json".into()],
+            prefixes: vec!["rules".into(), "templates".into(), "applications".into()],
+            seat_id: None,
+        }
+    }
+
     /// This scope's path membership at `tree` (a commit's own tree). `Instance` holds every path but the
     /// operation records; `Global` the fixed global set; `Teamspace`/`Seat`/`Clone` the folder their id
     /// resolves to in `tree` (live or `archive/`), none when the id is absent there; `Seat` also the
@@ -221,10 +251,7 @@ impl Scope {
         };
         match self {
             Scope::Instance => sp.all = true,
-            Scope::Global => {
-                sp.exact = vec!["graph.toml".into(), "threads-namespace.json".into()];
-                sp.prefixes = vec!["rules".into(), "templates".into(), "applications".into()];
-            }
+            Scope::Global => return Ok(Self::global_paths()),
             Scope::Teamspace(t) => folder(t.to_any())?,
             Scope::Seat(s) => {
                 folder(s.to_any())?;
@@ -242,6 +269,10 @@ impl Scope {
         seats: &[SeatId],
     ) -> Result<Vec<ScopePaths>, StoreError> {
         let located = layout::all_seats(tree)?;
+        let mut by_id = std::collections::HashMap::with_capacity(located.len());
+        for (loc, _) in &located {
+            by_id.entry(&loc.id).or_insert(loc.folder.as_str());
+        }
         Ok(seats
             .iter()
             .map(|s| {
@@ -249,12 +280,10 @@ impl Scope {
                 ScopePaths {
                     all: false,
                     exact: vec![],
-                    prefixes: located
-                        .iter()
-                        .filter(|(loc, _)| loc.id == any)
-                        .take(1)
-                        .map(|(loc, _)| loc.folder.as_str().to_owned())
-                        .collect(),
+                    prefixes: by_id
+                        .get(&any)
+                        .map(|folder| vec![(*folder).to_owned()])
+                        .unwrap_or_default(),
                     seat_id: Some(s.to_string()),
                 }
             })
@@ -276,6 +305,64 @@ impl Scope {
             }
         }
         Ok(false)
+    }
+
+    /// Like [`Self::contains_object_at`], reusing `paths` already resolved at `tree` and short-circuiting
+    /// when `id` is the scoped teamspace, seat, or clone itself.
+    pub fn contains_object_with_paths(
+        &self,
+        tree: &dyn TreeRead,
+        fallback: Option<&dyn TreeRead>,
+        paths: &ScopePaths,
+        id: &AnyId,
+    ) -> Result<bool, StoreError> {
+        let is_self = match self {
+            Scope::Teamspace(t) => id == &t.to_any(),
+            Scope::Seat(s) => id == &s.to_any(),
+            Scope::Clone(c) => id == &c.to_any(),
+            Scope::Instance | Scope::Global => false,
+        };
+        if is_self {
+            if !paths.prefixes.is_empty() {
+                return Ok(true);
+            }
+            return match fallback {
+                Some(fb) => Ok(layout::locate(fb, id)?.is_some()),
+                None => Ok(false),
+            };
+        }
+        if let Some(loc) = layout::locate(tree, id)? {
+            return Ok(paths.contains(&loc.record_path));
+        }
+        if let Some(fb) = fallback
+            && let Some(loc) = layout::locate(fb, id)?
+        {
+            return match self {
+                Scope::Instance | Scope::Global => Ok(paths.contains(&loc.record_path)),
+                _ => Ok(self.paths_at(fb)?.contains(&loc.record_path)),
+            };
+        }
+        Ok(false)
+    }
+}
+
+fn resolve_teamspace_in(
+    view: &CommitView<'_>,
+    target: Option<&str>,
+) -> Result<TeamspaceId, InstructionError> {
+    match resolve_scope_in(view, ScopeKind::Teamspace, target, PickMode::RetiredAllowed)? {
+        InstructionScope::Teamspace(id) => Ok(id),
+        _ => unreachable!("teamspace kind resolves to a teamspace"),
+    }
+}
+
+fn resolve_seat_in(
+    view: &CommitView<'_>,
+    target: Option<&str>,
+) -> Result<SeatId, InstructionError> {
+    match resolve_scope_in(view, ScopeKind::Seat, target, PickMode::RetiredAllowed)? {
+        InstructionScope::Seat(id) => Ok(id),
+        _ => unreachable!("seat kind resolves to a seat"),
     }
 }
 
@@ -754,5 +841,36 @@ mod tests {
                 .contains_object_at(&tb, None, &a.to_any())
                 .unwrap()
         );
+        // contains_object_with_paths matches contains_object_at across all scopes & fallback cases.
+        for sc in [
+            Scope::Instance,
+            Scope::Global,
+            Scope::Teamspace(t.clone()),
+            in_a,
+            in_b,
+        ] {
+            let paths_a = sc.paths_at(&ta).unwrap();
+            let paths_b = sc.paths_at(&tb).unwrap();
+            for id in [t.to_any(), a.to_any(), b.to_any()] {
+                assert_eq!(
+                    sc.contains_object_with_paths(&ta, Some(&tb), &paths_a, &id)
+                        .unwrap(),
+                    sc.contains_object_at(&ta, Some(&tb), &id).unwrap(),
+                    "{sc:?} ta {id}"
+                );
+                assert_eq!(
+                    sc.contains_object_with_paths(&ta, None, &paths_a, &id)
+                        .unwrap(),
+                    sc.contains_object_at(&ta, None, &id).unwrap(),
+                    "{sc:?} ta(no-fb) {id}"
+                );
+                assert_eq!(
+                    sc.contains_object_with_paths(&tb, None, &paths_b, &id)
+                        .unwrap(),
+                    sc.contains_object_at(&tb, None, &id).unwrap(),
+                    "{sc:?} tb {id}"
+                );
+            }
+        }
     }
 }

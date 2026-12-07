@@ -93,16 +93,10 @@ pub fn execute(
 ) -> anyhow::Result<()> {
     let head = pin_head(store)?;
     let scope = Scope::resolve(&ScopeArg::parse(&a.scope, AllowClone::No)?, store, &head)?;
-    let by = match &a.by {
-        None => None,
-        Some(b) => {
-            let arg = ScopeArg::parse(&["seat".to_owned(), b.clone()], AllowClone::No)?;
-            match Scope::resolve(&arg, store, &head)? {
-                Scope::Seat(id) => Some(id),
-                _ => unreachable!("a seat word resolves to a seat"),
-            }
-        }
-    };
+    let by =
+        a.by.as_deref()
+            .map(|b| Scope::resolve_seat(b, store, &head))
+            .transpose()?;
     let query = LogQuery {
         scope,
         by,

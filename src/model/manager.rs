@@ -74,6 +74,33 @@ impl Pointers {
         Ok(p)
     }
 
+    pub fn from_records<'a>(
+        teamspaces: impl IntoIterator<Item = &'a crate::model::teamspace::TeamspaceRecord>,
+        seats: impl IntoIterator<Item = &'a crate::model::seat::SeatRecord>,
+        node_manager_seat: Option<SeatId>,
+    ) -> Self {
+        let mut p = Pointers {
+            node_manager_seat,
+            ..Default::default()
+        };
+        for ts in teamspaces {
+            p.default_managers
+                .insert(ts.id.clone(), ts.default_manager.clone());
+        }
+        for s in seats {
+            p.seats.insert(
+                s.id.clone(),
+                SeatPointer {
+                    name: s.name.clone(),
+                    teamspace: s.teamspace.clone(),
+                    manager: s.manager.clone(),
+                    retired: s.lifecycle == Lifecycle::Retired,
+                },
+            );
+        }
+        p
+    }
+
     pub fn apply(&mut self, e: &PointerEdit) {
         match e {
             PointerEdit::SeatManager { seat, manager } => {

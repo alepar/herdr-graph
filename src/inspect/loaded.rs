@@ -22,7 +22,7 @@ use crate::model::{CloneId, SeatId, Timestamp};
 use crate::ports::store::RepoPath;
 use crate::store::history::Touch;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const SCHEMA: u32 = 1;
@@ -204,17 +204,56 @@ fn codex_form_differs(loaded: &str, occupant: &str) -> bool {
         && codex_bare(loaded) == codex_bare(occupant)
 }
 
-/// The status rule (spec §2.3): identity first, then content. `head` is the HEAD render of the clone's seat;
-/// `touches` answers the path-last-touched query for the stale parts, in one call.
-pub fn status(
+/// The parts a SessionStart hook would deliver for a seat's HEAD render, computed once per seat.
+pub struct HeadDelivery {
+    parts: Vec<RecordedPart>,
+}
+
+impl HeadDelivery {
+    pub fn from_rendered(head: &RenderedInstructions) -> Self {
+        let (parts, _) = delivered(head, &fit_hook(head, HOOK_RENDER_CAP));
+        Self { parts }
+    }
+}
+
+/// Outcome of comparing one clone's loaded record against its seat's [`HeadDelivery`].
+pub struct ComparedInstructions {
+    pub view: InstructionsView,
+    stale_paths: Vec<Option<RepoPath>>,
+}
+
+impl ComparedInstructions {
+    /// Distinct-eligible repo paths of the stale parts needing `last_touches` resolution.
+    pub fn stale_paths(&self) -> impl Iterator<Item = &RepoPath> {
+        self.stale_paths.iter().flatten()
+    }
+
+    /// Populate `stale_parts[].path_last_touched` in place from a resolved history map.
+    pub fn fill_touches(&mut self, touches: &BTreeMap<RepoPath, Touch>) {
+        for (part, rp) in self.view.stale_parts.iter_mut().zip(&self.stale_paths) {
+            if let Some(rp) = rp {
+                part.path_last_touched = touches.get(rp).map(|t| t.commit.0.clone());
+            }
+        }
+    }
+}
+
+/// The status rule (spec §2.3): identity first, then content. `head` is the HEAD delivery of the clone's
+/// seat; any stale parts are returned with `path_last_touched: None` and filled via
+/// [`ComparedInstructions::fill_touches`].
+pub fn compare(
     rec: Read,
     occupant_native_id: Option<&str>,
-    head: &RenderedInstructions,
-    touches: &dyn Fn(&[RepoPath]) -> BTreeMap<RepoPath, Touch>,
-) -> InstructionsView {
+    head: &HeadDelivery,
+) -> ComparedInstructions {
     let rec = match rec {
         Read::Record(r) => r,
-        Read::Missing | Read::Unreadable => return InstructionsView::unknown(),
+        Read::Missing | Read::Unreadable => {
+            return ComparedInstructions {
+                view: InstructionsView::unknown(),
+                stale_paths: vec![],
+            };
+        }
     };
     let mut view = InstructionsView {
         loaded_rev: Some(rec.rev.clone()),
@@ -237,18 +276,24 @@ pub fn status(
     };
     let (Some(loaded), Some(occupant)) = (rec.native_session_id.as_deref(), occupant_native_id)
     else {
-        return view;
+        return ComparedInstructions {
+            view,
+            stale_paths: vec![],
+        };
     };
     if loaded != occupant {
         if rec.source == InjectionSource::HookCodex && codex_form_differs(loaded, occupant) {
             view.note = Some(CODEX_FORM_NOTE.to_owned());
         }
-        return view;
+        return ComparedInstructions {
+            view,
+            stale_paths: vec![],
+        };
     }
 
-    let (now_parts, _) = delivered(head, &fit_hook(head, HOOK_RENDER_CAP));
+    let now_parts = &head.parts;
     let mut stale: Vec<(String, PartChange, String)> = Vec::new();
-    for h in &now_parts {
+    for h in now_parts {
         match rec.parts.iter().find(|p| p.label == h.label) {
             Some(p) if p.digest != h.digest || p.delivered != h.delivered => {
                 stale.push((h.label.clone(), PartChange::Modified, h.path.clone()));
@@ -264,77 +309,35 @@ pub fn status(
     }
     if stale.is_empty() {
         view.status = InstructionsStatus::Current;
-        return view;
+        return ComparedInstructions {
+            view,
+            stale_paths: vec![],
+        };
     }
-    let paths: Vec<RepoPath> = stale
-        .iter()
-        .filter_map(|(_, _, path)| RepoPath::new(path).ok())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let touched = touches(&paths);
     view.status = InstructionsStatus::Stale;
+    let mut stale_paths = Vec::with_capacity(stale.len());
     view.stale_parts = stale
         .into_iter()
-        .map(|(label, change, path)| StalePart {
-            label,
-            change,
-            path_last_touched: RepoPath::new(&path)
-                .ok()
-                .and_then(|rp| touched.get(&rp))
-                .map(|t| t.commit.0.clone()),
+        .map(|(label, change, path)| {
+            stale_paths.push(RepoPath::new(&path).ok());
+            StalePart {
+                label,
+                change,
+                path_last_touched: None,
+            }
         })
         .collect();
-    view
+    ComparedInstructions { view, stale_paths }
 }
 
-/// The view for one clone of a rendered seat: its record against the occupant's native session id, with the
-/// path-last-touched commits of any stale parts answered by `touches` (the caller's walker and cap; see
-/// [`HistoryPaths`] for batching them across clones).
-pub fn clone_view(
-    store: &crate::store::GitStore,
+/// Compare one clone's `.graph-local/loaded/<clone>.json` against its seat's [`HeadDelivery`].
+pub fn compare_clone(
+    instance: &Path,
     clone: &CloneId,
     occupant_native_id: Option<&str>,
-    head: &RenderedInstructions,
-    touches: &dyn Fn(&[RepoPath]) -> BTreeMap<RepoPath, Touch>,
-) -> InstructionsView {
-    status(read(store.root(), clone), occupant_native_id, head, touches)
-}
-
-/// One batched `last_touches` call, on the caller's walker and cap.
-pub type HistoryLookup<'a> =
-    dyn Fn(&[RepoPath]) -> Result<BTreeMap<RepoPath, Touch>, crate::ports::store::StoreError> + 'a;
-
-/// The history paths a view builder needs last-touch commits for, gathered over every clone (and the stack's
-/// manifest) so that one `HistoryWalker::last_touches` pass answers them all with the caller's walker and cap.
-///
-/// A builder runs [`clone_view`] once with [`HistoryPaths::recorder`] (every path-last-touched is `null`),
-/// then [`HistoryPaths::resolve`]s, then re-runs `clone_view` for the clones that came out stale with the map.
-#[derive(Default)]
-pub struct HistoryPaths(std::cell::RefCell<BTreeSet<RepoPath>>);
-
-impl HistoryPaths {
-    pub fn add(&self, paths: &[RepoPath]) {
-        self.0.borrow_mut().extend(paths.iter().cloned());
-    }
-
-    /// A `touches` answer for [`clone_view`] that records the paths asked for and knows none.
-    pub fn recorder(&self) -> impl Fn(&[RepoPath]) -> BTreeMap<RepoPath, Touch> + '_ {
-        |paths| {
-            self.add(paths);
-            BTreeMap::new()
-        }
-    }
-
-    /// The one history pass over everything recorded. A failed lookup is an empty map: a history read
-    /// failure only drops the commit column (`null`), never the view.
-    pub fn resolve(&self, lookup: &HistoryLookup) -> BTreeMap<RepoPath, Touch> {
-        let paths: Vec<RepoPath> = self.0.borrow().iter().cloned().collect();
-        if paths.is_empty() {
-            return BTreeMap::new();
-        }
-        lookup(&paths).unwrap_or_default()
-    }
+    head: &HeadDelivery,
+) -> ComparedInstructions {
+    compare(read(instance, clone), occupant_native_id, head)
 }
 
 #[cfg(test)]
@@ -379,10 +382,6 @@ mod tests {
         format!("{}\n", c.to_string().repeat(n - 1))
     }
 
-    fn no_touches(_: &[RepoPath]) -> BTreeMap<RepoPath, Touch> {
-        BTreeMap::new()
-    }
-
     fn rec(
         dir: &Path,
         clone: &CloneId,
@@ -410,7 +409,7 @@ mod tests {
         occ: Option<&str>,
         head: &RenderedInstructions,
     ) -> InstructionsView {
-        status(read(dir, clone), occ, head, &no_touches)
+        compare(read(dir, clone), occ, &HeadDelivery::from_rendered(head)).view
     }
 
     #[test]
@@ -554,7 +553,7 @@ mod tests {
         );
         // a modified, b removed, d added
         let head = rendered(&[("a", "ONE\n"), ("c", "three\n"), ("d", "four\n")]);
-        let touched = |paths: &[RepoPath]| {
+        let touched = |paths: &[RepoPath]| -> BTreeMap<RepoPath, Touch> {
             paths
                 .iter()
                 .map(|p| {
@@ -568,7 +567,14 @@ mod tests {
                 })
                 .collect()
         };
-        let v = status(read(tmp.path(), &clone), Some("s-1"), &head, &touched);
+        let mut cmp = compare(
+            read(tmp.path(), &clone),
+            Some("s-1"),
+            &HeadDelivery::from_rendered(&head),
+        );
+        let paths: Vec<RepoPath> = cmp.stale_paths().cloned().collect();
+        cmp.fill_touches(&touched(&paths));
+        let v = cmp.view;
         assert_eq!(v.status, InstructionsStatus::Stale);
         let got: Vec<_> = v
             .stale_parts

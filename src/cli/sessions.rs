@@ -66,14 +66,7 @@ fn prepare(
     let arg = ScopeArg::parse(scope, AllowClone::Yes)?;
     let scope = Scope::resolve(&arg, store, &head)?;
     let inv = Inventory::load(store, &head, &scope)?;
-    let view = build(
-        &inv,
-        &SessionsQuery {
-            scope,
-            since,
-            limit,
-        },
-    );
+    let view = build(&inv, &SessionsQuery { since, limit });
     Ok((Envelope::new(&head, view), Format::from_flag(json)))
 }
 

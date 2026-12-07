@@ -7,7 +7,7 @@ use crate::daemon::client::{CallMode, call_daemon};
 use crate::daemon::client::{EXIT_NO_INSTANCE, instance_or_none};
 use crate::inspect::log::RequesterView;
 use crate::inspect::output::{Envelope, Format, View, print};
-use crate::inspect::scope::{AllowClone, Scope, ScopeArg};
+use crate::inspect::scope::Scope;
 use crate::inspect::{fail, pin_head};
 use crate::model::change::Requester;
 use crate::model::{AnyId, CommitId, OpId};
@@ -224,24 +224,12 @@ fn resolve_filters(
     let resolve = || -> anyhow::Result<(Option<String>, Option<String>)> {
         let store = crate::store::GitStore::open(&root)?;
         let at = pin_head(&store)?;
-        let one = |word: &str, name: &str| -> anyhow::Result<Scope> {
-            let arg = ScopeArg::parse(&[word.to_owned(), name.to_owned()], AllowClone::No)?;
-            Ok(Scope::resolve(&arg, &store, &at)?)
-        };
-        let seat = match seat {
-            Some(s) => match one("seat", s)? {
-                Scope::Seat(id) => Some(id.to_string()),
-                _ => unreachable!("seat word resolves to a seat"),
-            },
-            None => None,
-        };
-        let teamspace = match teamspace {
-            Some(t) => match one("teamspace", t)? {
-                Scope::Teamspace(id) => Some(id.to_string()),
-                _ => unreachable!("teamspace word resolves to a teamspace"),
-            },
-            None => None,
-        };
+        let seat = seat
+            .map(|s| Scope::resolve_seat(s, &store, &at).map(|id| id.to_string()))
+            .transpose()?;
+        let teamspace = teamspace
+            .map(|t| Scope::resolve_teamspace(t, &store, &at).map(|id| id.to_string()))
+            .transpose()?;
         Ok((seat, teamspace))
     };
     resolve().map_err(|e| fail(&e))

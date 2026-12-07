@@ -230,7 +230,7 @@ impl<'s> HistoryWalker<'s> {
     }
 }
 
-fn is_under(path: &RepoPath, base: &RepoPath) -> bool {
+pub(crate) fn is_under(path: &RepoPath, base: &RepoPath) -> bool {
     let (p, b) = (path.as_str(), base.as_str());
     b.is_empty() || p == b || (p.starts_with(b) && p.as_bytes().get(b.len()) == Some(&b'/'))
 }

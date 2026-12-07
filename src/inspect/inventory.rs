@@ -112,15 +112,22 @@ impl Inventory {
             at: at.clone(),
         };
         let teamspaces = layout::list_teamspaces(&view)?;
-        let seats = layout::all_seats(&view)?;
-        let clones = layout::all_clones(&view)?;
-
         let ts_ids: BTreeSet<TeamspaceId> = teamspaces.iter().map(|(_, t)| t.id.clone()).collect();
-        let seat_parent: BTreeMap<&SeatId, &TeamspaceId> =
-            seats.iter().map(|(_, s)| (&s.id, &s.teamspace)).collect();
-        for (_, s) in &seats {
-            if !ts_ids.contains(&s.teamspace) {
-                return Err(unresolved(&s.id, "teamspace", &s.teamspace));
+        let mut seat_parent: BTreeMap<SeatId, TeamspaceId> = BTreeMap::new();
+        let mut seats_by_ts: BTreeMap<TeamspaceId, Vec<(ObjectLocation, SeatRecord)>> =
+            BTreeMap::new();
+        let mut clones: Vec<(ObjectLocation, CloneRecord)> = Vec::new();
+        for (tloc, _) in &teamspaces {
+            for (sloc, s) in layout::list_seats(&view, &tloc.folder)? {
+                if !ts_ids.contains(&s.teamspace) {
+                    return Err(unresolved(&s.id, "teamspace", &s.teamspace));
+                }
+                clones.extend(layout::list_clones(&view, &sloc.folder)?);
+                seat_parent.insert(s.id.clone(), s.teamspace.clone());
+                seats_by_ts
+                    .entry(s.teamspace.clone())
+                    .or_default()
+                    .push((sloc, s));
             }
         }
         // Clones kept by the scope, grouped under their seat.
@@ -158,7 +165,7 @@ impl Inventory {
         let mut out = Vec::new();
         for (tloc, t) in teamspaces {
             let mut seat_entries = Vec::new();
-            for (sloc, s) in seats.iter().filter(|(_, s)| s.teamspace == t.id) {
+            for (sloc, s) in seats_by_ts.remove(&t.id).unwrap_or_default() {
                 let clone_entries: Vec<CloneEntry> = kept
                     .remove(&s.id)
                     .unwrap_or_default()
@@ -172,8 +179,8 @@ impl Inventory {
                 if own || !clone_entries.is_empty() {
                     tombstones += clone_entries.iter().filter(|c| c.tombstone).count();
                     seat_entries.push(SeatEntry {
-                        location: sloc.clone(),
-                        record: s.clone(),
+                        location: sloc,
+                        record: s,
                         clones: clone_entries,
                     });
                 }

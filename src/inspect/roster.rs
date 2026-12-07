@@ -1,10 +1,13 @@
 //! `roster` (spec §2.2): the seat/clone roster body and its one builder.
-use crate::bootstrap::instructions::{RenderedInstructions, render_instructions};
+use crate::bootstrap::instructions::render_instructions;
 use crate::inspect::inventory::{Inventory, RuntimeView, TranscriptRef};
 use crate::inspect::loaded;
 use crate::inspect::log::LogQuery;
-use crate::inspect::output::{InstructionsStatus, InstructionsView, View};
-use crate::inspect::scope::{Member, Scope};
+use crate::inspect::output::{
+    InstructionsStatus, InstructionsView, View, fmt_utc_hm, fmt_utc_min, serde_word, short_hash,
+};
+use crate::inspect::scope::{Member, Scope, ScopePaths};
+use crate::model::change::Category;
 use crate::model::clone::SeatFactState;
 use crate::model::harness::Harness;
 use crate::model::manager::Pointers;
@@ -12,13 +15,14 @@ use crate::model::{
     Binding, CloneId, CloneLifecycle, CommitId, HerdrPaneId, HerdrTabId, HerdrWorkspaceId,
     Lifecycle, NsId, OpId, SeatId, TeamspaceId, Timestamp,
 };
-use crate::ports::herdr::{AgentStatus, HerdrSnapshot};
-use crate::ports::store::{Store, StoreError};
+use crate::ports::herdr::{AgentStatus, HerdrSnapshot, PaneInfo};
+use crate::ports::store::{RepoPath, Store, StoreError};
 use crate::store::GitStore;
-use crate::store::history::{HistoryWalker, ScanReport};
+use crate::store::history::{HistoryWalker, ScanReport, Touch, is_under};
+use crate::store::layout;
 use crate::store::tree::CommitView;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::ops::ControlFlow;
 
@@ -236,6 +240,15 @@ fn state_word(s: &SeatFactState) -> &'static str {
     }
 }
 
+impl Roster {
+    pub fn clones_mut(&mut self) -> impl Iterator<Item = &mut RosterClone> {
+        self.teamspaces
+            .iter_mut()
+            .flat_map(|t| &mut t.seats)
+            .flat_map(|s| &mut s.clones)
+    }
+}
+
 /// The one roster builder (daemon-free CLI and the daemon's roster.live). `at` is the invocation's pinned HEAD.
 pub fn build(store: &GitStore, at: &CommitId, q: &RosterQuery) -> Result<Roster, StoreError> {
     build_with_cap(store, at, q, HistoryWalker::DEFAULT_MAX_SCAN)
@@ -261,6 +274,16 @@ pub fn build_with_bindings(
     build_inner(store, at, q, all_bindings, HistoryWalker::DEFAULT_MAX_SCAN)
 }
 
+fn pointers_from_inventory(inv: &Inventory, node_manager_seat: Option<SeatId>) -> Pointers {
+    Pointers::from_records(
+        inv.teamspaces.iter().map(|t| &t.record),
+        inv.teamspaces
+            .iter()
+            .flat_map(|t| t.seats.iter().map(|s| &s.record)),
+        node_manager_seat,
+    )
+}
+
 fn build_inner(
     store: &GitStore,
     at: &CommitId,
@@ -269,23 +292,40 @@ fn build_inner(
     max_scan: usize,
 ) -> Result<(Roster, Bindings), StoreError> {
     let mut bindings = Bindings::default();
-    let history = loaded::HistoryPaths::default();
-    let mut heads: BTreeMap<SeatId, RenderedInstructions> = BTreeMap::new();
     let inv = Inventory::load(store, at, &q.scope)?;
     let view = CommitView {
         store: store as &dyn Store,
         at: at.clone(),
     };
-    let pointers = Pointers::load(&view)?;
+    let whole_inv = if all_bindings && q.scope != Scope::Instance {
+        Some(Inventory::load(store, at, &Scope::Instance)?)
+    } else {
+        None
+    };
+    let pointers = if q.scope == Scope::Instance {
+        let nm = layout::read_graph(&view)?.node_manager_seat;
+        pointers_from_inventory(&inv, nm)
+    } else if let Some(whole) = &whole_inv {
+        let nm = layout::read_graph(&view)?.node_manager_seat;
+        pointers_from_inventory(whole, nm)
+    } else if inv.teamspaces.is_empty() {
+        Pointers::default()
+    } else {
+        Pointers::load(&view)?
+    };
     let node_manager = pointers.live_node_manager();
 
+    let mut stale_paths: BTreeSet<RepoPath> = BTreeSet::new();
+    let mut stale_clones: Vec<(usize, usize, usize, loaded::ComparedInstructions)> = Vec::new();
     let mut teamspaces = Vec::new();
     for t in &inv.teamspaces {
+        let ti = teamspaces.len();
         let mut seats = Vec::new();
         for s in &t.seats {
             if s.record.lifecycle == Lifecycle::Retired && !q.all {
                 continue;
             }
+            let si = seats.len();
             let manager = pointers
                 .effective_manager(&s.record.id)
                 .ok()
@@ -294,63 +334,81 @@ fn build_inner(
                     name: pointers.name(&id).unwrap_or(id.as_str()).to_owned(),
                     id,
                 });
-            // Each clone's loaded record is compared against this render.
-            let rendered: Result<RenderedInstructions, StoreError> =
-                render_instructions(&view, at, &s.record.id);
-            let clones = s
+            let kept_clones: Vec<_> = s
                 .clones
                 .iter()
                 .filter(|c| q.all || c.record.lifecycle != CloneLifecycle::Retired)
-                .map(|c| {
-                    let r = &c.record;
-                    let occupant = r.occupant.as_ref().map(|o| {
-                        let cur = c.current();
-                        OccupantView {
-                            harness: o.harness,
-                            native_session: o.native_session.clone(),
-                            native_session_id: cur.map(|e| e.session.native_session_id.clone()),
-                            transcript: cur.and_then(|e| e.transcript.clone()),
-                            since: o.since,
-                        }
-                    });
-                    let threads = r.threads_seat.as_ref().map(|seat| ThreadsView {
-                        seat: seat.clone(),
-                        state: r
-                            .seat_fact
-                            .as_ref()
-                            .map(|f| state_word(&f.state).to_owned()),
-                        read_at: r.seat_fact.as_ref().map(|f| f.read_at),
-                    });
-                    if let Some(b) = &r.runtime.bound {
-                        bindings.clones.insert(r.id.clone(), b.clone());
-                    }
-                    let instructions = match &rendered {
-                        Ok(head) => loaded::clone_view(
-                            store,
-                            &r.id,
-                            occupant
-                                .as_ref()
-                                .and_then(|o| o.native_session_id.as_deref()),
-                            head,
-                            &history.recorder(),
-                        ),
-                        Err(e) => InstructionsView::error(e.to_string()),
-                    };
-                    RosterClone {
-                        id: r.id.clone(),
-                        name: r.name.clone(),
-                        lifecycle: r.lifecycle,
-                        runtime: c.runtime.clone(),
-                        occupant,
-                        threads,
-                        instructions,
-                        live: None,
-                    }
-                })
                 .collect();
-            if let Ok(head) = rendered {
-                heads.insert(s.record.id.clone(), head);
-            }
+            let clones = if kept_clones.is_empty() {
+                Vec::new()
+            } else {
+                // Each clone's loaded record is compared against this seat's single HEAD render.
+                let rendered = render_instructions(&view, at, &s.record.id);
+                let head_delivery = rendered
+                    .as_ref()
+                    .ok()
+                    .map(loaded::HeadDelivery::from_rendered);
+                kept_clones
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ci, c)| {
+                        let r = &c.record;
+                        let occupant = r.occupant.as_ref().map(|o| {
+                            let cur = c.current();
+                            OccupantView {
+                                harness: o.harness,
+                                native_session: o.native_session.clone(),
+                                native_session_id: cur.map(|e| e.session.native_session_id.clone()),
+                                transcript: cur.and_then(|e| e.transcript.clone()),
+                                since: o.since,
+                            }
+                        });
+                        let threads = r.threads_seat.as_ref().map(|seat| ThreadsView {
+                            seat: seat.clone(),
+                            state: r
+                                .seat_fact
+                                .as_ref()
+                                .map(|f| state_word(&f.state).to_owned()),
+                            read_at: r.seat_fact.as_ref().map(|f| f.read_at),
+                        });
+                        if let Some(b) = &r.runtime.bound {
+                            bindings.clones.insert(r.id.clone(), b.clone());
+                        }
+                        let instructions = match &head_delivery {
+                            Some(hd) => {
+                                let cmp = loaded::compare_clone(
+                                    store.root(),
+                                    &r.id,
+                                    occupant
+                                        .as_ref()
+                                        .and_then(|o| o.native_session_id.as_deref()),
+                                    hd,
+                                );
+                                if cmp.view.status == InstructionsStatus::Stale {
+                                    stale_paths.extend(cmp.stale_paths().cloned());
+                                    stale_clones.push((ti, si, ci, cmp));
+                                    InstructionsView::unknown()
+                                } else {
+                                    cmp.view
+                                }
+                            }
+                            None => {
+                                InstructionsView::error(rendered.as_ref().unwrap_err().to_string())
+                            }
+                        };
+                        RosterClone {
+                            id: r.id.clone(),
+                            name: r.name.clone(),
+                            lifecycle: r.lifecycle,
+                            runtime: c.runtime.clone(),
+                            occupant,
+                            threads,
+                            instructions,
+                            live: None,
+                        }
+                    })
+                    .collect()
+            };
             seats.push(RosterSeat {
                 id: s.record.id.clone(),
                 name: s.record.name.clone(),
@@ -376,7 +434,7 @@ fn build_inner(
         }
     }
     if all_bindings {
-        let whole = Inventory::load(store, at, &Scope::Instance)?;
+        let whole = whole_inv.as_ref().unwrap_or(&inv);
         for t in &whole.teamspaces {
             if t.record.lifecycle != Lifecycle::Retired {
                 bindings.all.extend(t.record.runtime.bound.clone());
@@ -393,30 +451,13 @@ fn build_inner(
             }
         }
     }
-    // One history pass for every stale part of every clone, under the caller's cap.
-    let touches =
-        history.resolve(&|paths| HistoryWalker::new(store, at, max_scan).last_touches(paths));
-    if !touches.is_empty() {
-        for seat in teamspaces.iter_mut().flat_map(|t| t.seats.iter_mut()) {
-            let Some(head) = heads.get(&seat.id) else {
-                continue;
-            };
-            for c in &mut seat.clones {
-                if c.instructions.status == InstructionsStatus::Stale {
-                    c.instructions = loaded::clone_view(
-                        store,
-                        &c.id,
-                        c.occupant
-                            .as_ref()
-                            .and_then(|o| o.native_session_id.as_deref()),
-                        head,
-                        &|_| touches.clone(),
-                    );
-                }
-            }
+    let (scan, touches) = walk_history(store, at, &mut teamspaces, &stale_paths, max_scan)?;
+    for (ti, si, ci, mut cmp) in stale_clones {
+        if !touches.is_empty() {
+            cmp.fill_touches(&touches);
         }
+        teamspaces[ti].seats[si].clones[ci].instructions = cmp.view;
     }
-    let scan = fill_last_changes(store, at, &mut teamspaces, max_scan)?;
     let roster = Roster {
         live_unavailable: None,
         scan,
@@ -461,26 +502,34 @@ pub fn overlay(
     match snap {
         Err(reason) => {
             unavailable.herdr = Some(reason);
-            for c in roster
-                .teamspaces
-                .iter_mut()
-                .flat_map(|t| &mut t.seats)
-                .flat_map(|s| &mut s.clones)
-            {
+            for c in roster.clones_mut() {
                 c.live = None;
             }
             roster.unmanaged = unmanaged.then_some(None);
         }
         Ok(snap) => {
-            for c in roster
-                .teamspaces
-                .iter_mut()
-                .flat_map(|t| &mut t.seats)
-                .flat_map(|s| &mut s.clones)
-            {
+            let mut pane_index: HashMap<(&HerdrWorkspaceId, &HerdrTabId, &HerdrPaneId), &PaneInfo> =
+                HashMap::new();
+            for ws in &snap.workspaces {
+                for tb in &ws.tabs {
+                    for pn in &tb.panes {
+                        pane_index.entry((&ws.id, &tb.id, &pn.id)).or_insert(pn);
+                    }
+                }
+            }
+            for c in roster.clones_mut() {
                 let binding = bindings.clones.get(&c.id);
                 let same = binding.is_some_and(|b| b.incarnation.same_server(&snap.incarnation));
-                let pane = binding.filter(|_| same).and_then(|b| find_pane(snap, b));
+                let pane = binding
+                    .filter(|_| same)
+                    .and_then(|b| {
+                        Some((
+                            b.workspace_id.as_ref()?,
+                            b.tab_id.as_ref()?,
+                            b.pane_id.as_ref()?,
+                        ))
+                    })
+                    .and_then(|key| pane_index.get(&key).copied());
                 c.live = Some(CloneLive {
                     agent: pane.and_then(|p| p.agent.as_ref()).map(|a| AgentView {
                         kind: a.kind.clone(),
@@ -497,47 +546,38 @@ pub fn overlay(
         (unavailable.herdr.is_some() || unavailable.threads.is_some()).then_some(unavailable);
 }
 
-/// The snapshot's pane named by `b` (workspace, tab and pane all present and nested), if any.
-fn find_pane<'a>(
-    snap: &'a HerdrSnapshot,
-    b: &Binding,
-) -> Option<&'a crate::ports::herdr::PaneInfo> {
-    let (w, t, p) = (
-        b.workspace_id.as_ref()?,
-        b.tab_id.as_ref()?,
-        b.pane_id.as_ref()?,
-    );
-    snap.workspaces
-        .iter()
-        .find(|ws| &ws.id == w)?
-        .tabs
-        .iter()
-        .find(|tb| &tb.id == t)?
-        .panes
-        .iter()
-        .find(|pn| &pn.id == p)
-}
-
 /// Snapshot objects not named by any same-server binding in `bound`.
 fn unmanaged_of(snap: &HerdrSnapshot, bound: &[Binding]) -> Unmanaged {
-    let same: Vec<&Binding> = bound
-        .iter()
-        .filter(|b| b.incarnation.same_server(&snap.incarnation))
-        .collect();
+    let mut bound_ws = HashSet::new();
+    let mut bound_tabs = HashSet::new();
+    let mut bound_panes = HashSet::new();
+    for b in bound {
+        if b.incarnation.same_server(&snap.incarnation) {
+            if let Some(w) = &b.workspace_id {
+                bound_ws.insert(w);
+            }
+            if let Some(t) = &b.tab_id {
+                bound_tabs.insert(t);
+            }
+            if let Some(p) = &b.pane_id {
+                bound_panes.insert(p);
+            }
+        }
+    }
     let mut out = Unmanaged {
         workspaces: vec![],
         tabs: vec![],
         panes: vec![],
     };
     for w in &snap.workspaces {
-        if !same.iter().any(|b| b.workspace_id.as_ref() == Some(&w.id)) {
+        if !bound_ws.contains(&w.id) {
             out.workspaces.push(UnWorkspace {
                 id: w.id.clone(),
                 label: label(&w.label),
             });
         }
         for t in &w.tabs {
-            if !same.iter().any(|b| b.tab_id.as_ref() == Some(&t.id)) {
+            if !bound_tabs.contains(&t.id) {
                 out.tabs.push(UnTab {
                     id: t.id.clone(),
                     label: label(&t.label),
@@ -545,7 +585,7 @@ fn unmanaged_of(snap: &HerdrSnapshot, bound: &[Binding]) -> Unmanaged {
                 });
             }
             for p in &t.panes {
-                if !same.iter().any(|b| b.pane_id.as_ref() == Some(&p.id)) {
+                if !bound_panes.contains(&p.id) {
                     out.panes.push(UnPane {
                         id: p.id.clone(),
                         label: p.label.clone().filter(|l| !l.is_empty()),
@@ -558,17 +598,25 @@ fn unmanaged_of(snap: &HerdrSnapshot, bound: &[Binding]) -> Unmanaged {
     out
 }
 
-/// One `HistoryWalker` pass for every listed seat; matching is `LogQuery::matches_with` on the seat's scope,
-/// with the seats' paths resolved once per commit tree. A commit whose tree cannot be read blocks every seat
-/// still unmatched there (and a seat whose own match fails blocks only that seat): the seat reports
-/// `last_change_unreadable` and is never matched against older commits, so the result is a typed signal,
-/// never a failed roster and never a silently older change. `None` (no pass) when no seat is listed.
-fn fill_last_changes(
+fn touches_seat_structure(paths: &[RepoPath]) -> bool {
+    paths.iter().any(|p| {
+        let s = p.as_str();
+        s.ends_with("/teamspace.toml") || s.ends_with("/seat.toml")
+    })
+}
+
+/// One `HistoryWalker` pass for every listed seat and any stale instruction paths; matching is
+/// `LogQuery::matches_with` on each seat's scope, with the seats' paths cached across commits that do not
+/// touch `teamspace.toml` or `seat.toml`. A commit whose tree cannot be read blocks every seat still unmatched
+/// there (and a seat whose own match fails blocks only that seat): the seat reports `last_change_unreadable`
+/// and is never matched against older commits. `None` (no pass) when no seat is listed and no stale paths exist.
+fn walk_history(
     store: &GitStore,
     at: &CommitId,
     teamspaces: &mut [RosterTeamspace],
+    stale_paths: &BTreeSet<RepoPath>,
     max_scan: usize,
-) -> Result<Option<ScanReport>, StoreError> {
+) -> Result<(Option<ScanReport>, BTreeMap<RepoPath, Touch>), StoreError> {
     let mut pending: Vec<(&mut RosterSeat, LogQuery)> = teamspaces
         .iter_mut()
         .flat_map(|t| t.seats.iter_mut())
@@ -583,46 +631,81 @@ fn fill_last_changes(
             (s, q)
         })
         .collect();
-    if pending.is_empty() {
-        return Ok(None);
+    if pending.is_empty() && stale_paths.is_empty() {
+        return Ok((None, BTreeMap::new()));
     }
+    let all_seat_ids: Vec<SeatId> = pending.iter().map(|(s, _)| s.id.clone()).collect();
+    let mut cached_paths: Option<Vec<ScopePaths>> = None;
+    let mut found_touches: BTreeMap<RepoPath, Touch> = BTreeMap::new();
     let report = HistoryWalker::new(store, at, max_scan).walk(|c| {
-        let open: Vec<usize> = (0..pending.len())
-            .filter(|&i| {
-                pending[i].0.last_change.is_none() && pending[i].0.last_change_unreadable.is_none()
-            })
-            .collect();
-        let ids: Vec<SeatId> = open.iter().map(|&i| pending[i].0.id.clone()).collect();
-        match Scope::seat_paths_at(&store.at(&c.commit), &ids) {
-            Ok(paths) => {
-                for (&i, paths) in open.iter().zip(&paths) {
-                    let (seat, q) = &mut pending[i];
-                    match q.matches_with(store, c, paths) {
-                        Ok(true) => {
-                            seat.last_change = Some(LastChange {
-                                at: c.at,
-                                op: c.trailers.op.clone(),
-                                summary: c
-                                    .operation
-                                    .as_ref()
-                                    .map_or_else(|| c.summary.clone(), |o| o.summary.clone()),
-                            });
-                        }
-                        Ok(false) => {}
-                        Err(_) => seat.last_change_unreadable = Some(c.commit.clone()),
-                    }
-                }
-            }
-            Err(_) => {
-                for &i in &open {
-                    pending[i].0.last_change_unreadable = Some(c.commit.clone());
+        if found_touches.len() < stale_paths.len() {
+            for p in stale_paths {
+                if !found_touches.contains_key(p) && c.paths.iter().any(|cp| is_under(cp, p)) {
+                    found_touches.insert(
+                        p.clone(),
+                        Touch {
+                            commit: c.commit.clone(),
+                            at: c.at,
+                        },
+                    );
                 }
             }
         }
-        if pending
+        let bookkeeping = c
+            .operation
+            .as_ref()
+            .is_some_and(|o| o.kind.category() == Category::Bookkeeping);
+        if !bookkeeping {
+            let open: Vec<usize> = (0..pending.len())
+                .filter(|&i| {
+                    pending[i].0.last_change.is_none()
+                        && pending[i].0.last_change_unreadable.is_none()
+                })
+                .collect();
+            if !open.is_empty() {
+                let paths_res = match &cached_paths {
+                    Some(p) => Ok(p),
+                    None => match Scope::seat_paths_at(&store.at(&c.commit), &all_seat_ids) {
+                        Ok(p) => Ok(&*cached_paths.insert(p)),
+                        Err(e) => Err(e),
+                    },
+                };
+                match paths_res {
+                    Ok(paths) => {
+                        for &i in &open {
+                            let (seat, q) = &mut pending[i];
+                            match q.matches_with(store, c, &paths[i]) {
+                                Ok(true) => {
+                                    seat.last_change = Some(LastChange {
+                                        at: c.at,
+                                        op: c.trailers.op.clone(),
+                                        summary: c.operation.as_ref().map_or_else(
+                                            || c.summary.clone(),
+                                            |o| o.summary.clone(),
+                                        ),
+                                    });
+                                }
+                                Ok(false) => {}
+                                Err(_) => seat.last_change_unreadable = Some(c.commit.clone()),
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        for &i in &open {
+                            pending[i].0.last_change_unreadable = Some(c.commit.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if touches_seat_structure(&c.paths) {
+            cached_paths = None;
+        }
+        let seats_done = pending
             .iter()
-            .all(|(s, _)| s.last_change.is_some() || s.last_change_unreadable.is_some())
-        {
+            .all(|(s, _)| s.last_change.is_some() || s.last_change_unreadable.is_some());
+        let touches_done = found_touches.len() == stale_paths.len();
+        if seats_done && touches_done {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
@@ -634,44 +717,17 @@ fn fill_last_changes(
                 || (seat.last_change_unreadable.is_none() && !report.stopped_early),
         );
     }
-    Ok(Some(report))
+    Ok(((!pending.is_empty()).then_some(report), found_touches))
 }
 
-pub(crate) fn serde_word<T: Serialize>(v: &T) -> String {
-    match serde_json::to_value(v) {
-        Ok(serde_json::Value::String(s)) => s,
-        _ => "?".into(),
-    }
-}
-
-pub(crate) fn instructions_text(i: &InstructionsView) -> String {
-    let mut s = match i.status {
-        InstructionsStatus::Current => match &i.loaded_rev {
-            Some(r) => format!("current @{}", &r[..r.len().min(12)]),
-            None => "current".into(),
-        },
-        InstructionsStatus::Stale => format!("stale ({} parts)", i.stale_parts.len()),
-        InstructionsStatus::Unknown => match &i.loaded_rev {
-            Some(r) => format!(
-                "unknown (loaded @{} into {})",
-                &r[..r.len().min(12)],
-                i.loaded_session
-                    .as_deref()
-                    .unwrap_or("session not identified")
-            ),
-            None => "unknown".into(),
-        },
-        InstructionsStatus::Error => {
-            format!("error: {}", i.message.as_deref().unwrap_or("unknown error"))
-        }
-    };
-    if i.truncated {
-        s.push_str(" truncated");
-    }
-    if let Some(n) = &i.note {
-        let _ = write!(s, " [{n}]");
-    }
-    s
+#[cfg(test)]
+fn fill_last_changes(
+    store: &GitStore,
+    at: &CommitId,
+    teamspaces: &mut [RosterTeamspace],
+    max_scan: usize,
+) -> Result<Option<ScanReport>, StoreError> {
+    walk_history(store, at, teamspaces, &BTreeSet::new(), max_scan).map(|(scan, _)| scan)
 }
 
 fn clone_line(c: &RosterClone) -> String {
@@ -699,7 +755,7 @@ fn clone_line(c: &RosterClone) -> String {
                 "{} {} ({native}, {transcript}) since {}",
                 serde_word(&o.harness),
                 o.native_session,
-                o.since.format("%H:%MZ")
+                fmt_utc_hm(&o.since)
             )
         }
     };
@@ -719,7 +775,7 @@ fn clone_line(c: &RosterClone) -> String {
         occupant,
         tseat,
         tstate,
-        instructions_text(&c.instructions)
+        c.instructions.summary_text()
     );
     if let Some(l) = &c.live {
         line.push_str("  ");
@@ -779,16 +835,11 @@ impl View for Roster {
                         let _ = write!(
                             line,
                             "  last change unknown (unreadable tree at {})",
-                            &at[..at.len().min(12)]
+                            short_hash(at, 12)
                         );
                     }
                     (Some(l), _) => {
-                        let _ = write!(
-                            line,
-                            "  last change {} {}",
-                            l.at.format("%Y-%m-%d %H:%MZ"),
-                            l.summary
-                        );
+                        let _ = write!(line, "  last change {} {}", fmt_utc_min(&l.at), l.summary);
                     }
                     (None, Some(false)) => line.push_str("  last change older than scan"),
                     (None, _) => line.push_str("  last change -"),
@@ -1501,14 +1552,14 @@ mod tests {
     #[test]
     fn instructions_text_forms() {
         let mut v = InstructionsView::unknown();
-        assert_eq!(instructions_text(&v), "unknown");
+        assert_eq!(v.summary_text(), "unknown");
         v.status = InstructionsStatus::Current;
         v.loaded_rev = Some("1e01e11c4a2b9999".into());
-        assert_eq!(instructions_text(&v), "current @1e01e11c4a2b");
+        assert_eq!(v.summary_text(), "current @1e01e11c4a2b");
         v.truncated = true;
-        assert_eq!(instructions_text(&v), "current @1e01e11c4a2b truncated");
+        assert_eq!(v.summary_text(), "current @1e01e11c4a2b truncated");
         assert_eq!(
-            instructions_text(&InstructionsView::error("boom")),
+            InstructionsView::error("boom").summary_text(),
             "error: boom"
         );
     }
@@ -1877,5 +1928,59 @@ mod tests {
         let back: Roster = serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
         assert_eq!(back.unmanaged, Some(None));
         assert_eq!(back, r);
+    }
+
+    #[test]
+    fn bookkeeping_skipped_and_rename_invalidates_last_change_cache() {
+        let mut fx = Fx::new();
+        let t = fx.teamspace("proj", Lifecycle::Active);
+        let a = fx.seat(&t, "alpha", Lifecycle::Active);
+        let b = fx.seat(&t, "beta", Lifecycle::Active);
+        fx.set_time("2026-11-05T10:00:00Z");
+        fx.commit("init");
+        // alpha's newest non-bookkeeping change happened under its old folder name.
+        fx.set_time("2026-11-05T11:00:00Z");
+        fx.put_file(
+            RepoPath::new("teamspaces/proj/seats/alpha/notes.md").unwrap(),
+            b"1".to_vec(),
+        );
+        let op_a = fx.operation(
+            crate::model::change::RequestKind::SeatOverride,
+            "alpha old folder",
+            human(),
+        );
+        fx.commit_with_trailers("alpha old folder", Some(&op_a), None);
+        // Rename alpha via a bookkeeping commit? No, SeatRename is non-bookkeeping; test
+        // bookkeeping on top of beta's change, and rename alpha before beta's newest change.
+        fx.set_time("2026-11-05T12:00:00Z");
+        fx.rename_seat(&b, "beta2");
+        let op_b = fx.operation(
+            crate::model::change::RequestKind::SeatRename,
+            "beta renamed",
+            human(),
+        );
+        fx.commit_with_trailers("beta renamed", Some(&op_b), None);
+        // Bookkeeping commit touching alpha's folder should be skipped for last_change.
+        fx.set_time("2026-11-05T13:00:00Z");
+        fx.put_file(
+            RepoPath::new("teamspaces/proj/seats/alpha/notes.md").unwrap(),
+            b"2".to_vec(),
+        );
+        let op_book = fx.operation(
+            crate::model::change::RequestKind::Bookkeeping,
+            "bookkeeping",
+            crate::model::change::Requester::default(),
+        );
+        fx.commit_with_trailers("bookkeeping", Some(&op_book), None);
+
+        let r = roster(&fx, Scope::Instance, false);
+        assert_eq!(
+            seat_of(&r, &a).last_change.as_ref().unwrap().summary,
+            "alpha old folder"
+        );
+        assert_eq!(
+            seat_of(&r, &b).last_change.as_ref().unwrap().summary,
+            "beta renamed"
+        );
     }
 }

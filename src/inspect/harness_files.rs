@@ -89,10 +89,6 @@ fn stat(path: &Path) -> Option<(u64, Option<Timestamp>)> {
     Some((md.len(), md.modified().ok().map(Timestamp::from)))
 }
 
-fn exists(path: &Path) -> bool {
-    stat(path).is_some()
-}
-
 #[derive(Default)]
 struct Acc {
     files: BTreeMap<PathBuf, HarnessFile>,
@@ -101,11 +97,11 @@ struct Acc {
 }
 
 impl Acc {
-    /// Record `path` for `harness` (`None`: listed but picked by no harness, a shadowed file). A path that
-    /// does not exist is skipped.
-    fn add(&mut self, path: PathBuf, origin: Origin, harness: Option<HarnessName>) {
+    /// Record `path` for `harness` (`None`: listed but picked by no harness, a shadowed file). Returns
+    /// whether the file existed; a missing path is skipped.
+    fn add(&mut self, path: PathBuf, origin: Origin, harness: Option<HarnessName>) -> bool {
         let Some((bytes, mtime)) = stat(&path) else {
-            return;
+            return false;
         };
         let e = self.files.entry(path.clone()).or_insert(HarnessFile {
             path,
@@ -127,6 +123,7 @@ impl Acc {
             e.harnesses.push(h);
             e.harnesses.sort();
         }
+        true
     }
 
     fn finish(self) -> Vec<HarnessFile> {
@@ -198,11 +195,9 @@ fn discover_codex(acc: &mut Acc, cwd: &Path, user: &UserDirs) {
     for dir in chain {
         let origin = origin_of(dir, cwd);
         let (over, plain) = (dir.join("AGENTS.override.md"), dir.join("AGENTS.md"));
-        if exists(&over) {
-            acc.add(over, origin, Some(HarnessName::Codex));
-            if exists(&plain) {
-                acc.shadowed.insert(plain.clone());
-                acc.add(plain, origin, None);
+        if acc.add(over, origin, Some(HarnessName::Codex)) {
+            if acc.add(plain.clone(), origin, None) {
+                acc.shadowed.insert(plain);
             }
         } else {
             acc.add(plain, origin, Some(HarnessName::Codex));
@@ -210,26 +205,30 @@ fn discover_codex(acc: &mut Acc, cwd: &Path, user: &UserDirs) {
     }
     if let Some(dir) = &user.codex {
         let over = dir.join("AGENTS.override.md");
-        let pick = if exists(&over) {
-            over
-        } else {
-            dir.join("AGENTS.md")
-        };
-        acc.add(pick, Origin::User, Some(HarnessName::Codex));
+        if !acc.add(over, Origin::User, Some(HarnessName::Codex)) {
+            acc.add(
+                dir.join("AGENTS.md"),
+                Origin::User,
+                Some(HarnessName::Codex),
+            );
+        }
     }
 }
 
 fn discover_claude(acc: &mut Acc, cwd: &Path, user: &UserDirs) {
     let dirs: Vec<&Path> = cwd.ancestors().collect();
-    let has_claude_md = dirs
-        .iter()
-        .any(|d| CLAUDE_FILES.iter().any(|f| exists(&d.join(f))));
+    let claude = Some(HarnessName::Claude);
+    let mut has_claude_md = false;
+    for dir in &dirs {
+        let origin = origin_of(dir, cwd);
+        for f in CLAUDE_FILES {
+            if acc.add(dir.join(f), origin, claude) {
+                has_claude_md = true;
+            }
+        }
+    }
     for dir in dirs {
         let origin = origin_of(dir, cwd);
-        let claude = Some(HarnessName::Claude);
-        for f in CLAUDE_FILES {
-            acc.add(dir.join(f), origin, claude);
-        }
         acc.add(dir.join(".claude").join("CLAUDE.md"), origin, claude);
         let mut rules = Vec::new();
         rule_files(&dir.join(".claude").join("rules"), &mut rules);
@@ -238,9 +237,8 @@ fn discover_claude(acc: &mut Acc, cwd: &Path, user: &UserDirs) {
         }
         if !has_claude_md {
             let agents = dir.join("AGENTS.md");
-            if exists(&agents) {
-                acc.claude_fallback.insert(agents.clone());
-                acc.add(agents, origin, claude);
+            if acc.add(agents.clone(), origin, claude) {
+                acc.claude_fallback.insert(agents);
             }
         }
     }

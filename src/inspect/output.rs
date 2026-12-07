@@ -195,6 +195,67 @@ impl InstructionsView {
             ..Self::unknown()
         }
     }
+
+    /// One-line text summary used by `roster` and `instructions stack`.
+    pub fn summary_text(&self) -> String {
+        use std::fmt::Write as _;
+        let mut s = match self.status {
+            InstructionsStatus::Current => match &self.loaded_rev {
+                Some(r) => format!("current @{}", short_hash(r, 12)),
+                None => "current".into(),
+            },
+            InstructionsStatus::Stale => format!("stale ({} parts)", self.stale_parts.len()),
+            InstructionsStatus::Unknown => match &self.loaded_rev {
+                Some(r) => format!(
+                    "unknown (loaded @{} into {})",
+                    short_hash(r, 12),
+                    self.loaded_session
+                        .as_deref()
+                        .unwrap_or("session not identified")
+                ),
+                None => "unknown".into(),
+            },
+            InstructionsStatus::Error => {
+                format!(
+                    "error: {}",
+                    self.message.as_deref().unwrap_or("unknown error")
+                )
+            }
+        };
+        if self.truncated {
+            s.push_str(" truncated");
+        }
+        if let Some(n) = &self.note {
+            let _ = write!(s, " [{n}]");
+        }
+        s
+    }
+}
+
+/// The serde (snake_case) string word of an enum value.
+pub fn serde_word<T: Serialize>(v: &T) -> String {
+    match serde_json::to_value(v) {
+        Ok(serde_json::Value::String(s)) => s,
+        _ => "?".into(),
+    }
+}
+
+/// Char-safe prefix of at most `n` characters (never panics on non-ASCII UTF-8).
+pub fn short_hash(s: &str, n: usize) -> &str {
+    match s.char_indices().nth(n) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
+/// `YYYY-MM-DD HH:MMZ` in UTC.
+pub fn fmt_utc_min(t: &Timestamp) -> String {
+    t.format("%Y-%m-%d %H:%MZ").to_string()
+}
+
+/// `HH:MMZ` in UTC.
+pub fn fmt_utc_hm(t: &Timestamp) -> String {
+    t.format("%H:%MZ").to_string()
 }
 
 impl Default for InstructionsView {
@@ -291,5 +352,14 @@ mod tests {
         assert_eq!(e["status"], json!("error"));
         assert_eq!(e["message"], json!("x"));
         assert_eq!(e["parts"], json!([]));
+    }
+
+    #[test]
+    fn short_hash_is_char_safe() {
+        assert_eq!(short_hash("1e01e11c4a2b9999", 12), "1e01e11c4a2b");
+        assert_eq!(short_hash("abc", 12), "abc");
+        // Multi-byte UTF-8 boundary: must not panic.
+        let non_ascii = "abcdefghijkézzzz";
+        assert_eq!(short_hash(non_ascii, 12), "abcdefghijké");
     }
 }
