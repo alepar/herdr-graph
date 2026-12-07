@@ -319,17 +319,21 @@ pub fn ensure_with_committed(
                     .and_then(|c| c.tree())
                     .map_err(recovery)?;
                 let mut populated = false;
-                tree.walk(git2::TreeWalkMode::PreOrder, |dir, e| {
+                match tree.walk(git2::TreeWalkMode::PreOrder, |dir, e| {
                     if e.kind() == Some(git2::ObjectType::Blob)
                         && e.name().is_some_and(|n| {
                             n.ends_with(".toml") && !(dir.is_empty() && n == "graph.toml")
                         })
                     {
                         populated = true;
+                        return git2::TreeWalkResult::Abort;
                     }
                     git2::TreeWalkResult::Ok
-                })
-                .map_err(recovery)?;
+                }) {
+                    Ok(()) => {}
+                    Err(e) if populated && e.code() == git2::ErrorCode::User => {}
+                    Err(e) => return Err(recovery(e)),
+                }
                 if populated {
                     return Err(recovery(
                         "unbound graph has committed records in current state or history",

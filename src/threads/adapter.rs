@@ -2,7 +2,6 @@
 //! session per graph instance; mutations go through the durable intent journal, reads are queries.
 //! A busy service or a dropped connection is reported as such for the reconciler to back off on; the adapter
 //! never retries registration on its own, so it can never take over another registration.
-use super::fake::thread_for_ensure_key;
 use crate::model::HerdrPaneId;
 use crate::model::clone::{InvitationState, InviteConstraint};
 use crate::ports::threads::*;
@@ -37,20 +36,26 @@ pub(crate) fn call_budget(clock: &dyn ThreadsClock, d: Duration) -> CallBudget {
     }
 }
 
+fn is_transport_error(code: &ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::HostUnavailable
+            | ErrorCode::TransportDenied
+            | ErrorCode::DeadlineExceeded
+            | ErrorCode::Cancelled
+            | ErrorCode::StaleServiceGeneration
+            | ErrorCode::ServiceNotRegistered
+            | ErrorCode::DaemonBootChanged
+    )
+}
+
 /// Map a threads API error onto the port's error classes: busy and connection trouble are retried with
 /// backoff by the reconciler, everything else is a definitive answer.
 pub(crate) fn api_error(e: ApiError) -> ThreadsError {
     match e.code {
-        ErrorCode::ServiceBusy => ThreadsError::ServiceBusy,
-        ErrorCode::HostUnavailable
-        | ErrorCode::TransportDenied
-        | ErrorCode::UnknownOutcome
-        | ErrorCode::DeadlineExceeded
-        | ErrorCode::Cancelled
-        | ErrorCode::StaleServiceGeneration
-        | ErrorCode::ServiceNotRegistered
-        | ErrorCode::DaemonBootChanged => {
-            ThreadsError::Disconnected(format!("{:?}: {}", e.code, e.detail))
+        ErrorCode::ServiceBusy | ErrorCode::StoreBusy => ThreadsError::ServiceBusy,
+        code if is_transport_error(&code) || code == ErrorCode::UnknownOutcome => {
+            ThreadsError::Disconnected(format!("{code:?}: {}", e.detail))
         }
         ErrorCode::Unsupported | ErrorCode::UnsupportedHarness => ThreadsError::Unsupported,
         code => ThreadsError::Rejected(format!("{code:?}: {}", e.detail)),
@@ -71,24 +76,19 @@ pub(crate) fn level_refused(detail: &str) -> ThreadsError {
     ))
 }
 
-/// Whether `e` is the [`level_refused`] registration error.
-fn is_level_refused(e: &ThreadsError) -> bool {
-    matches!(e, ThreadsError::Rejected(m) if m.starts_with("herdr-threads daemon refused service_session_v"))
-}
-
-/// Map a registration refusal: a daemon that does not serve graph's level answers `Unsupported`
-/// ("unsupported service capability"), which is the named [`level_refused`] error; anything else as usual.
-pub(crate) fn register_error(e: ApiError) -> ThreadsError {
+/// Map a registration refusal preserving `LevelRefused` as a typed variant for [`restore_outcome`].
+fn register_error_raw(e: ApiError) -> MutateError {
     match e.code {
-        ErrorCode::Unsupported => level_refused(&e.detail),
-        _ => api_error(e),
+        ErrorCode::Unsupported => MutateError::LevelRefused(e.detail),
+        _ => MutateError::Local(api_error(e)),
     }
 }
 
 /// A mutation's failure before it is mapped onto the port's error classes: threads' own answer (with whether
-/// its intent stays pending for replay), or a local failure (registration, the intent journal).
+/// its intent stays pending for replay), a v4 level refusal, or a local failure (registration, intent journal).
 pub(crate) enum MutateError {
     Api { error: ApiError, pending: bool },
+    LevelRefused(String),
     Local(ThreadsError),
 }
 
@@ -96,6 +96,7 @@ impl MutateError {
     fn into_threads(self) -> ThreadsError {
         match self {
             Self::Api { error, .. } => api_error(error),
+            Self::LevelRefused(detail) => level_refused(&detail),
             Self::Local(e) => e,
         }
     }
@@ -130,25 +131,16 @@ pub(crate) fn restore_outcome(answer: Result<ServiceResult, MutateError>) -> Sea
             ErrorCode::ServiceBusy | ErrorCode::StoreBusy => R::ServiceBusy,
             ErrorCode::StaleHostObservation => R::StaleHostObservation,
             ErrorCode::UnknownOutcome => R::OutcomeUnknown,
-            ErrorCode::HostUnavailable
-            | ErrorCode::TransportDenied
-            | ErrorCode::DeadlineExceeded
-            | ErrorCode::Cancelled
-            | ErrorCode::StaleServiceGeneration
-            | ErrorCode::ServiceNotRegistered
-            | ErrorCode::DaemonBootChanged => R::Unreachable,
+            code if is_transport_error(&code) => R::Unreachable,
             // InvalidRequest (replace on a held seat, a bad id), OperationPayloadMismatch (the key reused with
             // another payload) and every other refusal.
             _ => R::InvalidRequest,
         },
-        Err(MutateError::Local(e)) if is_level_refused(&e) => R::Unsupported,
+        Err(MutateError::LevelRefused(_)) => R::Unsupported,
         Err(MutateError::Local(e)) => return SeatRestoreOutcome::from_error(&e),
     };
     SeatRestoreOutcome::refused(reason)
 }
-
-/// How `api_error` renders threads' `Conflict` code (`Rejected("Conflict: <detail>")`).
-const CONFLICT_PREFIX: &str = "Conflict:";
 
 fn rejected(what: &str, e: impl std::fmt::Display) -> ThreadsError {
     ThreadsError::Rejected(format!("{what}: {e}"))
@@ -345,7 +337,7 @@ impl ServiceThreads {
 
     /// Register on first use (and after the session was dropped). A busy answer is returned as `ServiceBusy`;
     /// registration is attempted once per call and never forced.
-    async fn ready(&self) -> Result<(), ThreadsError> {
+    async fn ready_raw(&self) -> Result<(), MutateError> {
         if self.client.registration().await.is_some() {
             return Ok(());
         }
@@ -353,7 +345,11 @@ impl ServiceThreads {
             .register(&self.budget())
             .await
             .map(|_| ())
-            .map_err(register_error)
+            .map_err(register_error_raw)
+    }
+
+    async fn ready(&self) -> Result<(), ThreadsError> {
+        self.ready_raw().await.map_err(MutateError::into_threads)
     }
 
     /// Replay mutations left unresolved by a dropped connection or an earlier crash, in order. The result of
@@ -362,7 +358,13 @@ impl ServiceThreads {
         &self,
         want: &OperationId,
     ) -> Result<Option<ServiceResult>, MutateError> {
-        let keys: Vec<OperationId> = self.pending.lock().await.clone();
+        let keys: Vec<OperationId> = {
+            let p = self.pending.lock().await;
+            if p.is_empty() {
+                return Ok(None);
+            }
+            p.clone()
+        };
         let mut found = None;
         for key in keys {
             match self.client.replay(&key, &self.budget()).await {
@@ -415,7 +417,7 @@ impl ServiceThreads {
 
     /// `mutate` with threads' answer unmapped.
     async fn mutate_raw(&self, op: ServiceOperation) -> Result<ServiceResult, MutateError> {
-        self.ready().await.map_err(MutateError::Local)?;
+        self.ready_raw().await?;
         let key = op
             .operation_key()
             .cloned()
@@ -571,14 +573,6 @@ impl ThreadsPort for ServiceThreads {
             ServiceResult::Invitation(_) | ServiceResult::AlreadyJoined(_) => Ok(()),
             other => Err(rejected("invite", format!("unexpected result {other:?}"))),
         }
-    }
-
-    async fn membership(
-        &self,
-        thread: &ThreadRef,
-        seat: &ThreadsSeatRef,
-    ) -> Result<Option<InvitationState>, ThreadsError> {
-        Ok(self.membership_detail(thread, seat).await?.map(|d| d.state))
     }
 
     async fn membership_detail(
@@ -753,7 +747,7 @@ impl ThreadsPort for ServiceThreads {
             seat: seat.map(seat_id).transpose()?,
             operation: operation_id(op),
         });
-        reserve_outcome(self.mutate(op).await)
+        reserve_outcome(self.mutate_raw(op).await)
     }
 
     /// One `UnretireSeat` request (`service_session_v3`).
@@ -777,16 +771,6 @@ impl ThreadsPort for ServiceThreads {
         op: &OpKey,
     ) -> SeatRestoreOutcome {
         self.restore(seat, pane, replace, op).await
-    }
-
-    /// U2 (threads 3.6.0): `ResurrectSeat` with `replace: None` on the held seat's own saved pane.
-    async fn rebind_held_seat(
-        &self,
-        seat: &ThreadsSeatRef,
-        pane: &HerdrPaneId,
-        op: &OpKey,
-    ) -> SeatRestoreOutcome {
-        self.restore(seat, pane, None, op).await
     }
 
     /// One `FinalizeRetirement` request (`service_session_v3`); threads releases the seat's key with it.
@@ -862,17 +846,17 @@ impl ThreadsPort for ServiceThreads {
 /// Map the answer to a `ReserveContinuityKey` onto the port's outcome. Threads' `Conflict` is a value; every
 /// other refusal (retired, named or hc seat, unknown seat) and every transport problem stays an error.
 pub(crate) fn reserve_outcome(
-    answer: Result<ServiceResult, ThreadsError>,
+    answer: Result<ServiceResult, MutateError>,
 ) -> Result<ReserveOutcome, ThreadsError> {
     match answer {
         Ok(ServiceResult::ContinuityKeyReserved(r)) => Ok(ReserveOutcome::Reserved {
             seat: r.seat.map(|s| ThreadsSeatRef(s.as_str().to_owned())),
         }),
         Ok(_) => Err(rejected("reserve continuity key", "unexpected result")),
-        Err(ThreadsError::Rejected(m)) if m.starts_with(CONFLICT_PREFIX) => {
+        Err(MutateError::Api { error, .. }) if error.code == ErrorCode::Conflict => {
             Ok(ReserveOutcome::Conflict)
         }
-        Err(e) => Err(e),
+        Err(e) => Err(e.into_threads()),
     }
 }
 

@@ -29,12 +29,11 @@ use crate::reconcile::desired::DesiredRuntime;
 use crate::reconcile::planner::{TOKEN_KEY, incarnation_changed_at};
 use crate::reconcile::{Reconciler, StepReport, consume_prediction, predictions_with_status};
 use crate::store::tree::CommitView;
-use crate::threads::mapping::SeatRefusals;
 use crate::writer::OpEvent;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::{broadcast, watch};
 
@@ -117,8 +116,8 @@ struct SeatObserver {
     /// Read-only threads seat inspection, once per step (SeatObservation).
     seat_view: Arc<dyn ThreadsSeatView>,
     seat_view_logged: AtomicBool,
-    /// Per-seat refusal messages of the last read, when the seat view keeps them (the real one does).
-    seat_refusals: OnceLock<SeatRefusals>,
+    /// Per-seat refusal messages of the last successful read, for the `threads` status component.
+    seat_refusals: SeatRefusals,
     /// When each currently refused seat was first seen refused.
     refused_since: Mutex<BTreeMap<ThreadsSeatRef, Timestamp>>,
     /// Seats refused beyond `SEAT_LOST_AFTER`, for the `threads` status component.
@@ -135,20 +134,12 @@ impl SeatObserver {
         Self {
             seat_view,
             seat_view_logged: AtomicBool::new(false),
-            seat_refusals: OnceLock::new(),
+            seat_refusals: SeatRefusals::default(),
             refused_since: Mutex::new(BTreeMap::new()),
             seat_lost: SeatLost::default(),
             seat_read: SeatReadState::default(),
             unresolved_reads: AtomicU32::new(0),
         }
-    }
-
-    /// The per-seat refusal messages the seat view kept from its last read.
-    fn refusal_messages(&self) -> BTreeMap<ThreadsSeatRef, String> {
-        self.seat_refusals
-            .get()
-            .map(|r| r.lock().unwrap_or_else(|e| e.into_inner()).clone())
-            .unwrap_or_default()
     }
 
     /// Track the seats this read omitted (a per-seat refusal). A seat refused for longer than
@@ -216,6 +207,10 @@ impl SeatObserver {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
+            self.seat_refusals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             self.unresolved_reads.store(0, Ordering::Relaxed);
             // Nothing seated, nothing to read: healthy and empty.
             *self.seat_read.lock().unwrap_or_else(|e| e.into_inner()) = SeatReadSnapshot {
@@ -225,39 +220,33 @@ impl SeatObserver {
             return Default::default();
         }
         let seats: Vec<_> = seated.iter().map(|(_, s)| s.clone()).collect();
-        let result = self.seat_view.inspect(&seats).await;
-        let messages = match &result {
-            Ok(_) => self.refusal_messages(),
-            Err(_) => BTreeMap::new(),
-        };
-        // One snapshot per full read, from this read's own outcome, while the step lock is held.
-        {
-            let snapshot = match &result {
-                Ok(statuses) => SeatReadSnapshot {
+        let (read, messages) = match self.seat_view.inspect(&seats).await {
+            Ok(inspect) => {
+                *self.seat_refusals.lock().unwrap_or_else(|e| e.into_inner()) =
+                    inspect.refusals.clone();
+                let refusals = seats
+                    .iter()
+                    .filter(|s| !inspect.statuses.contains_key(*s))
+                    .map(|s| (s.0.clone(), refusal_message(&inspect.refusals, s)))
+                    .collect();
+                *self.seat_read.lock().unwrap_or_else(|e| e.into_inner()) = SeatReadSnapshot {
                     last: Some(Ok(())),
-                    refusals: seats
-                        .iter()
-                        .filter(|s| !statuses.contains_key(*s))
-                        .map(|s| (s.0.clone(), refusal_message(&messages, s)))
-                        .collect(),
-                },
-                Err(e) => SeatReadSnapshot {
+                    refusals,
+                };
+                (ThreadsRead::Statuses(inspect.statuses), inspect.refusals)
+            }
+            Err(e) => {
+                *self.seat_read.lock().unwrap_or_else(|e| e.into_inner()) = SeatReadSnapshot {
                     last: Some(Err(e.to_string())),
                     refusals: BTreeMap::new(),
-                },
-            };
-            *self.seat_read.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
-        }
-        let read = match result {
-            Ok(statuses) => ThreadsRead::Statuses(statuses),
-            Err(e) => {
+                };
                 // Threads being down changes no binding; a protocol problem is logged once.
                 if matches!(e, ThreadsError::Rejected(_) | ThreadsError::Unsupported)
                     && !self.seat_view_logged.swap(true, Ordering::Relaxed)
                 {
                     eprintln!("herdr-graph: observe: threads seat read refused: {e}");
                 }
-                ThreadsRead::Unavailable
+                (ThreadsRead::Unavailable, BTreeMap::new())
             }
         };
         let lost = self.track_refusals(&seated, &read, &messages, now);
@@ -349,6 +338,9 @@ pub struct RuntimeLoop {
 
 /// Seats refused beyond the staleness window: `{clone, seat, error, since, remedy}` entries.
 pub type SeatLost = Arc<Mutex<Vec<serde_json::Value>>>;
+
+/// Per-seat refusals of the last successful seat read, shown by `status` as `seat_refusals`.
+pub type SeatRefusals = Arc<Mutex<BTreeMap<ThreadsSeatRef, String>>>;
 
 /// Why threads refused `seat`: the seat view's message, else a generic one.
 fn refusal_message(messages: &BTreeMap<ThreadsSeatRef, String>, seat: &ThreadsSeatRef) -> String {
@@ -683,9 +675,9 @@ impl RuntimeLoop {
         self.seats.seat_read.clone()
     }
 
-    /// Where the seat view keeps the message of each per-seat refusal, for the log and the lost-seat entries.
-    pub fn set_seat_refusals(&self, refusals: SeatRefusals) {
-        let _ = self.seats.seat_refusals.set(refusals);
+    /// Per-seat refusals of the last successful read, for the `threads` status component.
+    pub fn seat_refusals(&self) -> SeatRefusals {
+        self.seats.seat_refusals.clone()
     }
 
     pub fn subscribe_session_ended(&self) -> broadcast::Receiver<SessionEnded> {

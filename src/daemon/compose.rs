@@ -53,9 +53,7 @@ pub const STARTUP_STEPS: [&str; 6] = [
 pub type SeatViewError = Arc<Mutex<Option<String>>>;
 
 /// Seats the last seat read refused one by one (seat -> message), shown by `status` as `seat_refusals`.
-pub use crate::threads::mapping::SeatRefusals;
-
-pub use crate::observe::step::{SeatReadSnapshot, SeatReadState};
+pub use crate::observe::step::{SeatReadSnapshot, SeatReadState, SeatRefusals};
 
 /// Services the composition needs; production builds them from the environment, tests inject fakes.
 pub struct Services {
@@ -66,8 +64,6 @@ pub struct Services {
     pub seat_view: Arc<dyn ThreadsSeatView>,
     /// Last Rejected/Unsupported seat-view message, shown by the `threads` status component.
     pub seat_view_error: SeatViewError,
-    /// Seats the last seat read omitted as refused, shown by the `threads` status component.
-    pub seat_refusals: SeatRefusals,
     pub clock: Arc<dyn Clock>,
     /// Period of the reminder loop (`REMINDER_PERIOD` in the daemon; tests shrink it).
     pub reminder_period: Duration,
@@ -86,7 +82,6 @@ impl Services {
             pane_seat_map,
             seat_view: Arc::new(crate::threads::FakeThreadsSeatView::new()),
             seat_view_error: SeatViewError::default(),
-            seat_refusals: SeatRefusals::default(),
             clock,
             reminder_period: REMINDER_PERIOD,
         }
@@ -117,7 +112,6 @@ impl Services {
         );
         services.seat_view = ports.seat_view;
         services.seat_view_error = ports.seat_view_error;
-        services.seat_refusals = ports.seat_refusals;
         Ok(services)
     }
 }
@@ -138,7 +132,6 @@ pub struct ThreadsPorts {
     pub pane_seat_map: Arc<dyn PaneSeatMap>,
     pub seat_view: Arc<dyn ThreadsSeatView>,
     pub seat_view_error: SeatViewError,
-    pub seat_refusals: SeatRefusals,
 }
 
 /// `production_threads` plus the seat view over the same lazily located endpoint and its rejection slot.
@@ -149,13 +142,11 @@ pub fn production_ports(ctx: &DaemonCtx, inputs: DiscoveryInputs) -> ThreadsPort
     let _ = endpoint.locate();
     let map = Arc::new(LazyMap::new(endpoint.clone()));
     let seat_view_error = map.seat_view_error();
-    let seat_refusals = map.seat_refusals();
     ThreadsPorts {
         threads: Arc::new(LazyThreads::new(endpoint)),
         pane_seat_map: map.clone(),
         seat_view: map,
         seat_view_error,
-        seat_refusals,
     }
 }
 
@@ -229,7 +220,6 @@ pub async fn compose_with(
         pane_seat_map,
         seat_view,
         seat_view_error,
-        seat_refusals,
         clock,
         reminder_period,
     } = services;
@@ -285,7 +275,6 @@ pub async fn compose_with(
         ctx.claude_root.clone(),
         seat_view.clone(),
     );
-    runtime.set_seat_refusals(seat_refusals.clone());
     let transcripts = Transcripts::new(
         store.clone(),
         writer_port.clone(),
@@ -396,7 +385,7 @@ pub async fn compose_with(
         paths.root.clone(),
         SeatSlots {
             error: seat_view_error,
-            refusals: seat_refusals,
+            refusals: runtime.seat_refusals(),
             lost: runtime.seat_lost(),
         },
     );

@@ -207,13 +207,22 @@ pub const KEYLESS_REVERSIBLE_FOR: chrono::Duration = chrono::Duration::seconds(7
 
 /// Read-only view of threads seat state, once per observation step. Never writes to threads, never commits graph
 /// state, never fabricates a state when threads is unreachable.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SeatInspect {
+    pub statuses: BTreeMap<ThreadsSeatRef, SeatStatus>,
+    pub refusals: BTreeMap<ThreadsSeatRef, String>,
+}
+
 #[async_trait::async_trait]
 pub trait ThreadsSeatView: Send + Sync {
-    /// One status per requested seat, or the transport error of the first failing read (no partial map).
-    async fn inspect(
-        &self,
-        seats: &[ThreadsSeatRef],
-    ) -> Result<BTreeMap<ThreadsSeatRef, SeatStatus>, ThreadsError>;
+    /// One status (or per-seat refusal) per requested seat, or the transport error of the first failing read.
+    async fn inspect(&self, seats: &[ThreadsSeatRef]) -> Result<SeatInspect, ThreadsError>;
+}
+
+/// The thread id derived from an `ensure:<object>` operation key.
+pub fn thread_for_ensure_key(op_key: &OpKey) -> ThreadRef {
+    let object = op_key.0.strip_prefix("ensure:").unwrap_or(&op_key.0);
+    ThreadRef(format!("hg-{}", object.to_lowercase()))
 }
 
 /// What threads answers to a continuity-key reservation. A key bound elsewhere, or a seat holding another key,
@@ -248,23 +257,15 @@ pub trait ThreadsPort: Send + Sync {
         &self,
         thread: &ThreadRef,
         seat: &ThreadsSeatRef,
-    ) -> Result<Option<InvitationState>, ThreadsError>;
-    /// `membership` plus the threads-side ids. Additive to the original trait: the default has no ids.
+    ) -> Result<Option<InvitationState>, ThreadsError> {
+        Ok(self.membership_detail(thread, seat).await?.map(|d| d.state))
+    }
+    /// `membership` plus the threads-side ids.
     async fn membership_detail(
         &self,
         thread: &ThreadRef,
         seat: &ThreadsSeatRef,
-    ) -> Result<Option<MembershipDetail>, ThreadsError> {
-        Ok(self
-            .membership(thread, seat)
-            .await?
-            .map(|state| MembershipDetail {
-                state,
-                invitation: None,
-                requirement: None,
-                revision: None,
-            }))
-    }
+    ) -> Result<Option<MembershipDetail>, ThreadsError>;
     async fn notify(
         &self,
         thread: &ThreadRef,
@@ -340,13 +341,13 @@ pub trait ThreadsPort: Send + Sync {
         SeatRestoreOutcome::refused(SeatRestoreRefusal::Unsupported)
     }
     /// U2 (threads 3.6.0): ResurrectSeat with `replace: None` on a restart-held seat's own saved pane. Idempotent
-    /// under `op`. Additive: the default is `Unsupported`.
+    /// under `op`. Additive: the default delegates to `resurrect_seat(seat, pane, None, op)`.
     async fn rebind_held_seat(
         &self,
-        _seat: &ThreadsSeatRef,
-        _pane: &HerdrPaneId,
-        _op: &OpKey,
+        seat: &ThreadsSeatRef,
+        pane: &HerdrPaneId,
+        op: &OpKey,
     ) -> SeatRestoreOutcome {
-        SeatRestoreOutcome::refused(SeatRestoreRefusal::Unsupported)
+        self.resurrect_seat(seat, pane, None, op).await
     }
 }

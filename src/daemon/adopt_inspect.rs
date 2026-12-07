@@ -295,10 +295,10 @@ async fn handle(d: &Arc<AdoptInspectDeps>, args: &Value) -> Result<Value, Comman
         .collect();
     if !seats.is_empty() {
         match d.seat_view.inspect(&seats).await {
-            Ok(map) => {
+            Ok(inspect) => {
                 for p in &mut partials {
                     if let Some(seat) = &p.seat {
-                        match map.get(seat) {
+                        match inspect.statuses.get(seat) {
                             Some(st) => p.out["threads"]["status"] = json!(st),
                             None => {
                                 p.out["threads"]["status_error"] =

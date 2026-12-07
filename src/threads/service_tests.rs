@@ -966,9 +966,9 @@ fn restore_outcome_maps_every_variant() {
     // others keep the transport mapping.
     let local = |e| restore_outcome(Err(MutateError::Local(e)));
     assert_eq!(
-        local(super::adapter::level_refused(
-            "unsupported service capability"
-        )),
+        restore_outcome(Err(MutateError::LevelRefused(
+            "unsupported service capability".into()
+        ))),
         SeatRestoreOutcome::refused(R::Unsupported)
     );
     assert!(!R::Unsupported.retryable());
@@ -1178,7 +1178,7 @@ async fn seat_view_reads_resolved_and_reports_transport_errors() {
     );
     let read = map.inspect(&[seat("seat-a")]).await.unwrap();
     assert_eq!(
-        read[&seat("seat-a")],
+        read.statuses[&seat("seat-a")],
         SeatStatus::Resolved {
             pane: HerdrPaneId("w1:p1".into())
         }

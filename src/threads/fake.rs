@@ -144,12 +144,6 @@ fn replay(st: &State, op: &OpKey, payload: &str) -> Option<Result<StoredAnswer, 
     })
 }
 
-/// The thread id the fake (and the real adapter) derive from an `ensure:<object>` operation key.
-pub fn thread_for_ensure_key(op_key: &OpKey) -> ThreadRef {
-    let object = op_key.0.strip_prefix("ensure:").unwrap_or(&op_key.0);
-    ThreadRef(format!("hg-{}", object.to_lowercase()))
-}
-
 #[derive(Default)]
 pub struct FakeThreads {
     state: Mutex<State>,
@@ -641,15 +635,6 @@ impl ThreadsPort for FakeThreads {
         Ok(())
     }
 
-    async fn membership(
-        &self,
-        thread: &ThreadRef,
-        seat: &ThreadsSeatRef,
-    ) -> Result<Option<InvitationState>, ThreadsError> {
-        let _guard = self.namespace_guard().await?;
-        Ok(self.membership_detail(thread, seat).await?.map(|d| d.state))
-    }
-
     async fn membership_detail(
         &self,
         thread: &ThreadRef,
@@ -993,24 +978,24 @@ impl FakeThreadsSeatView {
 
 #[async_trait::async_trait]
 impl ThreadsSeatView for FakeThreadsSeatView {
-    async fn inspect(
-        &self,
-        seats: &[ThreadsSeatRef],
-    ) -> Result<BTreeMap<ThreadsSeatRef, SeatStatus>, ThreadsError> {
+    async fn inspect(&self, seats: &[ThreadsSeatRef]) -> Result<SeatInspect, ThreadsError> {
         let mut st = self.lock();
         st.reads += 1;
         if let Some(e) = st.error {
             return Err(e.to_error());
         }
-        Ok(seats
-            .iter()
-            .filter(|s| !st.refused.contains_key(s))
-            .map(|s| {
-                (
+        let mut statuses = BTreeMap::new();
+        let mut refusals = BTreeMap::new();
+        for s in seats {
+            if let Some(msg) = st.refused.get(s) {
+                refusals.insert(s.clone(), msg.clone());
+            } else {
+                statuses.insert(
                     s.clone(),
                     st.seats.get(s).cloned().unwrap_or(SeatStatus::Unresolved),
-                )
-            })
-            .collect())
+                );
+            }
+        }
+        Ok(SeatInspect { statuses, refusals })
     }
 }

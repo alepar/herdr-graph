@@ -10,6 +10,7 @@ pub mod assignment;
 pub mod discovery;
 pub mod effects;
 pub mod fake;
+pub mod graph;
 pub mod mapping;
 pub mod namespace;
 pub mod reconnect;
@@ -25,6 +26,7 @@ pub use mapping::{FakePaneSeatMap, PaneSeatMap, ThreadsSeatMap};
 
 use crate::daemon::registry::{CommandCtx, CommandError, Registry};
 use crate::model::clone::{CloneRecord, InvitationState, InviteConstraint, ThreadsLink};
+use crate::model::manager::Pointers;
 use crate::model::seat::SeatRecord;
 use crate::model::teamspace::TeamspaceRecord;
 use crate::model::{AnyId, CloneId, IdKind, SeatId};
@@ -34,7 +36,7 @@ use crate::reconcile::Reconciler;
 use crate::store::Record;
 use crate::store::tree::{CommitView, TreeRead};
 use crate::writer::{Applied, Mutation, MutationCx, MutationError, MutationRegistry, Reject};
-use effects::{Graph, GraphCache};
+use graph::{Graph, GraphCache};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -258,9 +260,10 @@ pub fn manager_line(chain: &[NamedId]) -> String {
     format!("manager: {}", hops.join(" -> "))
 }
 
-/// The live managers of `seat`, nearest first, as named ids. Integrity on a cycle or an unresolvable pointer.
-pub fn named_manager_chain(tree: &dyn TreeRead, seat: &SeatId) -> Result<Vec<NamedId>, StoreError> {
-    let pointers = crate::model::manager::Pointers::load(tree)?;
+fn named_chain_from_pointers(
+    pointers: &Pointers,
+    seat: &SeatId,
+) -> Result<Vec<NamedId>, StoreError> {
     pointers
         .manager_chain(seat)?
         .into_iter()
@@ -275,6 +278,12 @@ pub fn named_manager_chain(tree: &dyn TreeRead, seat: &SeatId) -> Result<Vec<Nam
             })
         })
         .collect()
+}
+
+/// The live managers of `seat`, nearest first, as named ids. Integrity on a cycle or an unresolvable pointer.
+pub fn named_manager_chain(tree: &dyn TreeRead, seat: &SeatId) -> Result<Vec<NamedId>, StoreError> {
+    let pointers = Pointers::load(tree)?;
+    named_chain_from_pointers(&pointers, seat)
 }
 
 impl WhoReply {
@@ -305,21 +314,7 @@ impl WhoReply {
 pub fn who(tree: &dyn TreeRead, target: &str) -> Result<WhoReply, StoreError> {
     let g = Graph::load(tree)?;
     let found = g
-        .clones
-        .values()
-        .filter(|c| {
-            c.runtime
-                .bound
-                .as_ref()
-                .and_then(|b| b.pane_id.as_ref())
-                .is_some_and(|p| p.0 == target)
-        })
-        .max_by_key(|c| {
-            (
-                c.lifecycle == crate::model::common::CloneLifecycle::Active,
-                c.rev,
-            )
-        })
+        .clone_for_pane(target)
         .or_else(|| {
             g.clones.values().find(|c| {
                 c.invitations
@@ -350,7 +345,14 @@ pub fn who(tree: &dyn TreeRead, target: &str) -> Result<WhoReply, StoreError> {
         .and_then(|c| c.occupant.as_ref())
         .map(|o| o.native_session.to_string());
     let manager_chain = match seat {
-        Some(s) => named_manager_chain(tree, &s.id)?,
+        Some(s) => {
+            let pointers = Pointers::from_records(
+                g.teamspaces.values(),
+                g.seats.values(),
+                crate::store::layout::read_graph(tree)?.node_manager_seat,
+            );
+            named_chain_from_pointers(&pointers, &s.id)?
+        }
         None => Vec::new(),
     };
     Ok(WhoReply {

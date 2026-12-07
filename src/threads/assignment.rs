@@ -151,12 +151,7 @@ fn holder_elsewhere(
     Ok(layout::all_clones(&cx.tree)?
         .into_iter()
         .map(|(_, c)| c)
-        .find(|c| {
-            &c.id != me
-                && c.lifecycle != CloneLifecycle::Retired
-                && !c.is_tombstone()
-                && c.threads_seat.as_deref() == Some(seat)
-        })
+        .find(|c| super::graph::is_live_seat_holder(c, me, seat))
         .map(|c| c.id))
 }
 

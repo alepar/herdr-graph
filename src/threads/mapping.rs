@@ -3,7 +3,7 @@
 use super::adapter::{api_error, call_budget, operation_id};
 use crate::model::HerdrPaneId;
 use crate::ports::threads::{
-    OpKey, RetirementKind, SeatStatus, ThreadsError, ThreadsSeatRef, ThreadsSeatView,
+    OpKey, RetirementKind, SeatInspect, SeatStatus, ThreadsError, ThreadsSeatRef, ThreadsSeatView,
 };
 use herdr_threads::client::local::LocalSocketClient;
 use herdr_threads::protocol::commands::{Command, ResolveSeat, SeatInspectQuery};
@@ -50,7 +50,6 @@ pub struct ThreadsSeatMap {
     clock: Arc<dyn ThreadsClock>,
     timeout: Duration,
     host: HostLocator,
-    refusals: SeatRefusals,
 }
 
 impl ThreadsSeatMap {
@@ -65,22 +64,21 @@ impl ThreadsSeatMap {
             clock,
             timeout: Duration::from_secs(5),
             host,
-            refusals: SeatRefusals::default(),
         }
     }
-}
 
-#[async_trait::async_trait]
-impl PaneSeatMap for ThreadsSeatMap {
-    async fn seat_for(&self, pane: &HerdrPaneId) -> Result<Option<ThreadsSeatRef>, ThreadsError> {
+    async fn call_resolve(
+        &self,
+        pane: &HerdrPaneId,
+        operation: OperationId,
+    ) -> Result<Result<ThreadsSeatRef, herdr_threads::protocol::results::ApiError>, ThreadsError>
+    {
         let target =
             HostTargetId::parse(pane.0.clone()).map_err(|e| ThreadsError::Rejected(e.into()))?;
-        // A new operation is essential: replaying a pane-keyed resolution could return
-        // the previous occupant's seat after a rebind. Allocation itself is unique per host/pane.
         let query = ResolveSeat {
             target,
             host: self.host.clone(),
-            operation: OperationId::new(format!("graph-resolve-{}", uuid::Uuid::new_v4())),
+            operation,
             locator_hint: None,
             tmux_hint: None,
             continuity_key: None,
@@ -92,13 +90,26 @@ impl PaneSeatMap for ThreadsSeatMap {
             .await
         {
             Ok(CommandResult::SeatResolved(seat)) => {
-                Ok(Some(ThreadsSeatRef(seat.as_str().to_owned())))
+                Ok(Ok(ThreadsSeatRef(seat.as_str().to_owned())))
             }
             Ok(_) => Err(ThreadsError::Rejected(
                 "unexpected result for host-qualified seat resolution".into(),
             )),
-            Err(e) => Err(api_error(e)),
+            Err(e) => Ok(Err(e)),
         }
+    }
+}
+
+#[async_trait::async_trait]
+impl PaneSeatMap for ThreadsSeatMap {
+    async fn seat_for(&self, pane: &HerdrPaneId) -> Result<Option<ThreadsSeatRef>, ThreadsError> {
+        // A new operation is essential: replaying a pane-keyed resolution could return
+        // the previous occupant's seat after a rebind. Allocation itself is unique per host/pane.
+        let op = OperationId::new(format!("graph-resolve-{}", uuid::Uuid::new_v4()));
+        self.call_resolve(pane, op)
+            .await?
+            .map(Some)
+            .map_err(api_error)
     }
 
     async fn resolve_seat(
@@ -106,35 +117,19 @@ impl PaneSeatMap for ThreadsSeatMap {
         pane: &HerdrPaneId,
         op: &OpKey,
     ) -> Result<SeatResolution, ThreadsError> {
-        let target =
-            HostTargetId::parse(pane.0.clone()).map_err(|e| ThreadsError::Rejected(e.into()))?;
-        let query = ResolveSeat {
-            target,
-            host: self.host.clone(),
-            operation: operation_id(op),
-            locator_hint: None,
-            tmux_hint: None,
-            continuity_key: None,
-        };
-        let budget = call_budget(&*self.clock, self.timeout);
-        match self
-            .client
-            .call_async(Command::ResolveSeat(query), &budget)
-            .await
-        {
-            Ok(CommandResult::SeatResolved(seat)) => Ok(SeatResolution::Seat(ThreadsSeatRef(
-                seat.as_str().to_owned(),
-            ))),
-            Ok(_) => Err(ThreadsError::Rejected(
-                "unexpected result for host-qualified seat resolution".into(),
-            )),
+        match self.call_resolve(pane, operation_id(op)).await? {
+            Ok(seat) => Ok(SeatResolution::Seat(seat)),
             // herdr-threads v3.0.0 refuses a restore hold (explicit or baseline), a target with an unresolved
             // seat mapping and an owner needing structural reconciliation with TargetUnresolved
             // (store/seats/resolution.rs); all of them lift without graph action.
-            Err(e) if e.code == ErrorCode::TargetUnresolved => Ok(SeatResolution::NotYet(e.detail)),
             // v3.1.0: the pane's key is bound to an unresolved seat, so no seat is minted for it; it lifts when
             // that seat resolves.
-            Err(e) if e.code == ErrorCode::ContinuityKeyPending => {
+            Err(e)
+                if matches!(
+                    e.code,
+                    ErrorCode::TargetUnresolved | ErrorCode::ContinuityKeyPending
+                ) =>
+            {
                 Ok(SeatResolution::NotYet(e.detail))
             }
             Err(e) => Err(api_error(e)),
@@ -177,9 +172,6 @@ pub(crate) fn seat_status(i: &SeatInspection) -> SeatStatus {
     }
 }
 
-/// Seats the last `inspect` refused (seat -> message); see `ThreadsSeatMap::refusals`.
-pub type SeatRefusals = Arc<Mutex<BTreeMap<ThreadsSeatRef, String>>>;
-
 /// What one seat's inspection call came to: a status, or a per-seat refusal that omits the seat.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SeatRead {
@@ -212,30 +204,20 @@ pub(crate) fn classify_inspect(
     }
 }
 
-impl ThreadsSeatMap {
-    /// The seats the last `inspect` omitted as refused, with the message; replaced on every call.
-    pub fn refusals(&self) -> SeatRefusals {
-        self.refusals.clone()
-    }
-}
-
 #[async_trait::async_trait]
 impl ThreadsSeatView for ThreadsSeatMap {
     /// A seat whose id does not parse client-side, or whose answer is seat-scoped (`SEAT_SCOPED`), is omitted
-    /// from the map and kept in `refusals`; the other seats are still read. Any other error fails the whole
-    /// read, which `observe_seats` turns into `ThreadsRead::Unavailable`: no binding change and no refusal
-    /// clock advanced. `refusals` is left as it was on that path; `track_refusals` ignores it on `Unavailable`.
-    async fn inspect(
-        &self,
-        seats: &[ThreadsSeatRef],
-    ) -> Result<BTreeMap<ThreadsSeatRef, SeatStatus>, ThreadsError> {
-        let mut out = BTreeMap::new();
-        let mut refused = BTreeMap::new();
+    /// from `statuses` and returned in `refusals`; the other seats are still read. Any other error fails the
+    /// whole read, which `observe_seats` turns into `ThreadsRead::Unavailable`: no binding change and no
+    /// refusal clock advanced.
+    async fn inspect(&self, seats: &[ThreadsSeatRef]) -> Result<SeatInspect, ThreadsError> {
+        let mut statuses = BTreeMap::new();
+        let mut refusals = BTreeMap::new();
         for seat in seats {
             let id = match SeatId::parse(seat.0.clone()) {
                 Ok(id) => id,
                 Err(e) => {
-                    refused.insert(seat.clone(), format!("seat id: {e}"));
+                    refusals.insert(seat.clone(), format!("seat id: {e}"));
                     continue;
                 }
             };
@@ -250,84 +232,73 @@ impl ThreadsSeatView for ThreadsSeatMap {
                 .await;
             match classify_inspect(answer)? {
                 SeatRead::Status(status) => {
-                    out.insert(seat.clone(), status);
+                    statuses.insert(seat.clone(), status);
                 }
                 SeatRead::Refused(message) => {
-                    refused.insert(seat.clone(), message);
+                    refusals.insert(seat.clone(), message);
                 }
             }
         }
-        *self.refusals.lock().unwrap_or_else(|e| e.into_inner()) = refused;
-        Ok(out)
+        Ok(SeatInspect { statuses, refusals })
     }
+}
+
+#[derive(Default)]
+struct FakeMapState {
+    seats: BTreeMap<String, String>,
+    failing: bool,
+    not_yet: BTreeMap<String, String>,
+    resolve_ops: Vec<OpKey>,
 }
 
 /// Test map: explicit pane -> seat entries.
 #[derive(Default)]
 pub struct FakePaneSeatMap {
-    seats: Mutex<BTreeMap<String, String>>,
-    failing: Mutex<bool>,
-    not_yet: Mutex<BTreeMap<String, String>>,
-    resolve_ops: Mutex<Vec<OpKey>>,
+    state: Mutex<FakeMapState>,
 }
 
 impl FakePaneSeatMap {
     pub fn new() -> Self {
         Self::default()
     }
+    fn lock(&self) -> std::sync::MutexGuard<'_, FakeMapState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
     pub fn set(&self, pane: &HerdrPaneId, seat: &str) {
-        self.seats
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(pane.0.clone(), seat.to_owned());
+        self.lock().seats.insert(pane.0.clone(), seat.to_owned());
     }
     pub fn clear(&self, pane: &HerdrPaneId) {
-        self.seats
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&pane.0);
+        self.lock().seats.remove(&pane.0);
     }
     /// `resolve_seat` of `pane` is refused with `reason` until the entry is cleared with `clear_not_yet`.
     pub fn set_not_yet(&self, pane: &HerdrPaneId, reason: &str) {
-        self.not_yet
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.lock()
+            .not_yet
             .insert(pane.0.clone(), reason.to_owned());
     }
     pub fn clear_not_yet(&self, pane: &HerdrPaneId) {
-        self.not_yet
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&pane.0);
+        self.lock().not_yet.remove(&pane.0);
     }
     /// Every operation key `resolve_seat` was called with, in order.
     pub fn resolve_ops(&self) -> Vec<OpKey> {
-        self.resolve_ops
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.lock().resolve_ops.clone()
     }
     /// While failing, lookups report a disconnected service.
     pub fn set_failing(&self, failing: bool) {
-        *self.failing.lock().unwrap_or_else(|e| e.into_inner()) = failing;
+        self.lock().failing = failing;
     }
 }
 
 #[async_trait::async_trait]
 impl PaneSeatMap for FakePaneSeatMap {
     async fn seat_for(&self, pane: &HerdrPaneId) -> Result<Option<ThreadsSeatRef>, ThreadsError> {
-        if *self.failing.lock().unwrap_or_else(|e| e.into_inner()) {
+        let st = self.lock();
+        if st.failing {
             return Err(ThreadsError::Disconnected(
                 "fake seat map unavailable".into(),
             ));
         }
-        Ok(self
-            .seats
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&pane.0)
-            .cloned()
-            .map(ThreadsSeatRef))
+        Ok(st.seats.get(&pane.0).cloned().map(ThreadsSeatRef))
     }
 
     async fn resolve_seat(
@@ -335,29 +306,17 @@ impl PaneSeatMap for FakePaneSeatMap {
         pane: &HerdrPaneId,
         op: &OpKey,
     ) -> Result<SeatResolution, ThreadsError> {
-        self.resolve_ops
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(op.clone());
-        if *self.failing.lock().unwrap_or_else(|e| e.into_inner()) {
+        let mut st = self.lock();
+        st.resolve_ops.push(op.clone());
+        if st.failing {
             return Err(ThreadsError::Disconnected(
                 "fake seat map unavailable".into(),
             ));
         }
-        if let Some(reason) = self
-            .not_yet
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&pane.0)
-        {
+        if let Some(reason) = st.not_yet.get(&pane.0) {
             return Ok(SeatResolution::NotYet(reason.clone()));
         }
-        match self
-            .seats
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&pane.0)
-        {
+        match st.seats.get(&pane.0) {
             Some(seat) => Ok(SeatResolution::Seat(ThreadsSeatRef(seat.clone()))),
             None => Ok(SeatResolution::NotYet(format!("no seat for pane {pane}"))),
         }
@@ -386,6 +345,10 @@ mod tests {
             Err(ThreadsError::ServiceBusy)
         ));
         assert!(matches!(
+            classify_inspect(Err(api(ErrorCode::StoreBusy))),
+            Err(ThreadsError::ServiceBusy)
+        ));
+        assert!(matches!(
             classify_inspect(Err(api(ErrorCode::HostUnavailable))),
             Err(ThreadsError::Disconnected(_))
         ));
@@ -404,7 +367,6 @@ mod tests {
             ErrorCode::Unauthorized,
             ErrorCode::CallerUnverified,
             ErrorCode::PermitExpired,
-            ErrorCode::StoreBusy,
             ErrorCode::StoreCorrupt,
             ErrorCode::StoreFull,
             ErrorCode::IncompatibleSchema,
@@ -431,8 +393,7 @@ mod tests {
         );
         let bad = ThreadsSeatRef(String::new());
         let read = map.inspect(std::slice::from_ref(&bad)).await.unwrap();
-        assert!(read.is_empty());
-        let refusals = map.refusals().lock().unwrap().clone();
-        assert!(refusals[&bad].starts_with("seat id:"), "{refusals:?}");
+        assert!(read.statuses.is_empty());
+        assert!(read.refusals[&bad].starts_with("seat id:"), "{read:?}");
     }
 }

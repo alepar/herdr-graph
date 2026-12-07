@@ -32,6 +32,18 @@ pub enum RequestStatus {
     Unresolved,
 }
 
+impl RequestStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Delivered => "delivered",
+            Self::Dispatched => "dispatched",
+            Self::Completed => "completed",
+            Self::Unresolved => "unresolved",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Delivery {
     #[serde(default, skip_serializing_if = "Option::is_none")]

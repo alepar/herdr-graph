@@ -73,14 +73,14 @@ pub fn align_end(file_bytes: &[u8], end: u64) -> u64 {
 /// Newline-aligned length of an open file of length `len`, reading only the tail (transcripts get large).
 pub fn aligned_len(file: &mut std::fs::File, len: u64) -> std::io::Result<u64> {
     use std::io::{Read, Seek, SeekFrom};
-    const CHUNK: u64 = 8192;
+    let mut buf = [0u8; 8192];
     let mut end = len;
     while end > 0 {
-        let start = end.saturating_sub(CHUNK);
-        let mut buf = vec![0u8; (end - start) as usize];
+        let start = end.saturating_sub(buf.len() as u64);
+        let n = (end - start) as usize;
         file.seek(SeekFrom::Start(start))?;
-        file.read_exact(&mut buf)?;
-        if let Some(i) = buf.iter().rposition(|b| *b == b'\n') {
+        file.read_exact(&mut buf[..n])?;
+        if let Some(i) = buf[..n].iter().rposition(|b| *b == b'\n') {
             return Ok(start + i as u64 + 1);
         }
         end = start;

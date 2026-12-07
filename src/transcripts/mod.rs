@@ -41,8 +41,11 @@ use crate::threads::PaneSeatMap;
 use crate::threads::effects::Graph;
 use delivery::{DeliveryCore, DeliveryExecutor, DeliverySource};
 use mutations::{bookkeeping_request, is_merged};
-use requests::{Destination, ListFilter, resolve_destination};
+#[cfg(test)]
+use requests::resolve_destination;
+use requests::{Destination, DestinationCache, ListFilter};
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -109,8 +112,8 @@ fn caller_object(g: &Graph, caller: &CallerInfo) -> Option<AnyId> {
     caller
         .pane_id
         .as_deref()
-        .and_then(|p| clone_for_pane(g, p))
-        .map(|c| c.to_any())
+        .and_then(|p| g.clone_for_pane(p))
+        .map(|c| c.id.to_any())
 }
 
 /// Journal meta: the launch export a check-in from `clone`'s pane lacked (spec §5).
@@ -119,26 +122,6 @@ pub(crate) fn export_rejected_key(clone: &CloneId) -> String {
 }
 
 const EXPORT_REMEDY: &str = "the pane's shell did not apply the graph's launch export; relaunch the agent from a shell that accepts \"export K=V\" (bash, zsh, sh or fish)";
-
-/// The clone bound to a Herdr pane (active clones first, then the newest).
-pub(crate) fn clone_for_pane(g: &Graph, pane: &str) -> Option<CloneId> {
-    g.clones
-        .values()
-        .filter(|c| {
-            c.runtime
-                .bound
-                .as_ref()
-                .and_then(|b| b.pane_id.as_ref())
-                .is_some_and(|p| p.0 == pane)
-        })
-        .max_by_key(|c| {
-            (
-                c.lifecycle == crate::model::common::CloneLifecycle::Active,
-                c.rev,
-            )
-        })
-        .map(|c| c.id.clone())
-}
 
 impl Transcripts {
     pub fn new(
@@ -195,7 +178,9 @@ impl Transcripts {
     /// Wait for an admitted op to commit (see [`Self::commit`]).
     pub(crate) async fn wait_committed(&self, op: OpId) -> Result<OpId, CommandError> {
         // Inside a CLI request this is the request deadline; internal callers keep `commit_timeout`.
+        const BACKOFF_MS: [u64; 4] = [5, 10, 25, 50];
         let deadline = crate::daemon::budget::wait_until(self.tuning().commit_timeout);
+        let mut step = 0usize;
         loop {
             match self.writer.status(&op) {
                 Ok(Some(OpState::Committed)) => return Ok(op),
@@ -222,7 +207,9 @@ impl Transcripts {
                 }
                 Err(e) => return Err(CommandError::unavailable(e.to_string())),
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            let delay = Duration::from_millis(BACKOFF_MS[step.min(BACKOFF_MS.len() - 1)]);
+            step += 1;
+            tokio::time::sleep(delay).await;
         }
     }
 
@@ -298,12 +285,13 @@ impl Transcripts {
     ) -> Result<(), CommandError> {
         let (clone, ns, path) = {
             let view = self.view().map_err(internal)?;
-            let rec = layout::list_transcripts(&view)
+            let loc = layout::locate(&view, &tr.to_any())
                 .map_err(internal)?
-                .into_iter()
-                .map(|(_, t)| t)
-                .find(|t| &t.id == tr)
                 .ok_or_else(|| CommandError::bad_request(format!("unknown transcript {tr}")))?;
+            let rec: crate::model::transcript::TranscriptRecord =
+                crate::store::record::read_toml(&view, &loc.record_path)
+                    .map_err(internal)?
+                    .ok_or_else(|| CommandError::bad_request(format!("unknown transcript {tr}")))?;
             (rec.clone, rec.native_session, rec.transcript_path)
         };
         let args = json!({
@@ -358,21 +346,23 @@ impl Transcripts {
         let work: Vec<Work> = {
             let view = self.view().map_err(internal)?;
             let g = Graph::load(&view).map_err(internal)?;
-            let transcripts: Vec<_> = layout::list_transcripts(&view)
-                .map_err(internal)?
-                .into_iter()
-                .map(|(_, t)| t)
-                .collect();
+            let transcripts: BTreeMap<TranscriptId, crate::model::transcript::TranscriptRecord> =
+                layout::list_transcripts(&view)
+                    .map_err(internal)?
+                    .into_iter()
+                    .map(|(_, t)| (t.id.clone(), t))
+                    .collect();
+            let mut dests = DestinationCache::new(&g, &view);
             let mut out = Vec::new();
             for (_, rq) in layout::list_requests(&view).map_err(internal)? {
                 if rq.status != RequestStatus::Pending || is_merged(&rq) || rq.unresolved.is_some()
                 {
                     continue;
                 }
-                let Some(tr) = transcripts.iter().find(|t| t.id == rq.transcript) else {
+                let Some(tr) = transcripts.get(&rq.transcript) else {
                     continue;
                 };
-                let dest = resolve_destination(&g, &view, &tr.seat).map_err(internal)?;
+                let dest = dests.resolve(&tr.seat).map_err(internal)?;
                 let teamspace_thread = g
                     .seats
                     .get(&tr.seat)
@@ -659,20 +649,26 @@ impl Transcripts {
                 Some(o) => o,
                 // A human at a terminal: attribute to the source seat the request is about.
                 None => {
-                    let req = layout::list_requests(&view)
+                    let req_loc = layout::locate(&view, &rq.to_any())
                         .map_err(internal)?
-                        .into_iter()
-                        .map(|(_, r)| r)
-                        .find(|r| r.id == rq)
                         .ok_or_else(|| CommandError::rejected(format!("{rq} does not exist")))?;
-                    let tr = layout::list_transcripts(&view)
+                    let req: ProcessingRequest =
+                        crate::store::record::read_toml(&view, &req_loc.record_path)
+                            .map_err(internal)?
+                            .ok_or_else(|| {
+                                CommandError::rejected(format!("{rq} does not exist"))
+                            })?;
+                    let tr_loc = layout::locate(&view, &req.transcript.to_any())
                         .map_err(internal)?
-                        .into_iter()
-                        .map(|(_, t)| t)
-                        .find(|t| t.id == req.transcript)
                         .ok_or_else(|| {
                             CommandError::rejected(format!("{} does not exist", req.transcript))
                         })?;
+                    let tr: crate::model::transcript::TranscriptRecord =
+                        crate::store::record::read_toml(&view, &tr_loc.record_path)
+                            .map_err(internal)?
+                            .ok_or_else(|| {
+                                CommandError::rejected(format!("{} does not exist", req.transcript))
+                            })?;
                     tr.seat.to_any()
                 }
             }
@@ -691,14 +687,13 @@ impl Transcripts {
     }
 
     /// Each clone whose last check-in lacked a variable the launch exported, with the remedy.
-    fn export_rejections(&self, view: &CommitView) -> Vec<serde_json::Value> {
-        let Ok(g) = Graph::load(view) else {
-            return Vec::new();
-        };
-        g.clones
-            .keys()
-            .filter_map(|id| {
-                let raw = self.journal.meta_get(&export_rejected_key(id)).ok().flatten()?;
+    fn export_rejections(&self) -> Vec<serde_json::Value> {
+        self.journal
+            .meta_prefix("export_rejected:")
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(k, raw)| {
+                let id = k.strip_prefix("export_rejected:")?;
                 let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
                 Some(json!({
                     "clone": id, "pane": v["pane"], "missing": v["missing"], "remedy": EXPORT_REMEDY,
@@ -728,7 +723,7 @@ impl Transcripts {
                 undeliverable.push(json!({ "request": r.id, "reason": why }));
             }
         }
-        let export_rejected = self.export_rejections(&view);
+        let export_rejected = self.export_rejections();
         json!({
             "export_rejected": export_rejected,
             "delivery": "fallback: ACK lives in graph, not threads (unless the threads-service-ack path is active)",

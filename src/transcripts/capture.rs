@@ -2,7 +2,7 @@
 //! profile order. The CLI turns the hook payload into an IPC `session.report`; the daemon resolves the clone
 //! and admits `observed.occupancy`, which ends the previous native session on a changed id (`/clear`) and
 //! triggers request creation for the session that just ended.
-use super::{Transcripts, clone_for_pane, export_rejected_key, internal};
+use super::{Transcripts, export_rejected_key, internal};
 use crate::daemon::registry::{CallerInfo, CommandError};
 use crate::ipc::IpcErrorCode;
 use crate::model::change::ChangeRequest;
@@ -196,14 +196,9 @@ impl Transcripts {
     /// Returns the number of reports applied.
     pub async fn ingest_spool(&self) -> usize {
         let mut state = self.spool_lock.lock().await;
-        if matches!(
-            self.journal.meta_get(crate::writer::WRITER_HALTED),
-            Ok(Some(_))
-        ) {
-            return 0;
-        }
         let dir = spool_dir(self.reconciler.instance());
         let Ok(rd) = std::fs::read_dir(&dir) else {
+            state.inflight.clear();
             return 0;
         };
         let mut files: Vec<PathBuf> = rd
@@ -211,6 +206,16 @@ impl Transcripts {
             .map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|x| x == "json"))
             .collect();
+        if files.is_empty() {
+            state.inflight.clear();
+            return 0;
+        }
+        if matches!(
+            self.journal.meta_get(crate::writer::WRITER_HALTED),
+            Ok(Some(_))
+        ) {
+            return 0;
+        }
         files.sort();
         state.inflight.retain(|p, _| files.contains(p));
         let mut applied = 0;
@@ -361,7 +366,8 @@ impl Transcripts {
                     a.pane
                         .as_deref()
                         .or(caller.pane_id.as_deref())
-                        .and_then(|p| clone_for_pane(&g, p))
+                        .and_then(|p| g.clone_for_pane(p))
+                        .map(|c| c.id.clone())
                 });
             let Some(rec) = id
                 .and_then(|id| g.clones.get(&id))
@@ -455,9 +461,18 @@ impl Transcripts {
     ) -> Result<serde_json::Value, CommandError> {
         let (changed, previous_ended) = {
             let view = self.view().map_err(internal)?;
-            let g = Graph::load(&view).map_err(internal)?;
-            let rec = g.clones.get(&p.clone);
-            let occupant = rec.and_then(|r| {
+            let rec = crate::store::layout::locate(&view, &p.clone.to_any())
+                .map_err(internal)?
+                .and_then(|loc| {
+                    crate::store::record::read_toml::<crate::model::clone::CloneRecord>(
+                        &view,
+                        &loc.record_path,
+                    )
+                    .transpose()
+                })
+                .transpose()
+                .map_err(internal)?;
+            let occupant = rec.as_ref().and_then(|r| {
                 let o = r.occupant.as_ref()?;
                 r.sessions.iter().find(|s| s.id == o.native_session)
             });

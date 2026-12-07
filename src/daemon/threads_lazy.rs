@@ -1,9 +1,9 @@
 //! Production threads ports that discover the `herdr-threads` service lazily and enforce the
 //! committed namespace boundary around every delegated call.
 use super::DaemonCtx;
-use super::compose::{SeatRefusals, SeatViewError};
+use super::compose::SeatViewError;
 use crate::model::HerdrPaneId;
-use crate::model::clone::{InvitationState, InviteConstraint};
+use crate::model::clone::InviteConstraint;
 use crate::ports::threads::*;
 use crate::threads::discovery::{DiscoveryInputs, resolve_state_dir};
 use crate::threads::namespace::{self, EXPECTED_EPOCH, Transition};
@@ -265,14 +265,6 @@ impl ThreadsPort for LazyThreads {
         let g = self.guarded().await?;
         g.inner.invite(thread, seat, constraint, op_key).await
     }
-    async fn membership(
-        &self,
-        thread: &ThreadRef,
-        seat: &ThreadsSeatRef,
-    ) -> Result<Option<InvitationState>, ThreadsError> {
-        let g = self.guarded().await?;
-        g.inner.membership(thread, seat).await
-    }
     async fn membership_detail(
         &self,
         thread: &ThreadRef,
@@ -359,17 +351,6 @@ impl ThreadsPort for LazyThreads {
             Err(e) => SeatRestoreOutcome::from_error(&e),
         }
     }
-    async fn rebind_held_seat(
-        &self,
-        seat: &ThreadsSeatRef,
-        pane: &HerdrPaneId,
-        op: &OpKey,
-    ) -> SeatRestoreOutcome {
-        match self.guarded().await {
-            Ok(g) => g.inner.rebind_held_seat(seat, pane, op).await,
-            Err(e) => SeatRestoreOutcome::from_error(&e),
-        }
-    }
     async fn release_continuity_key(&self, key: &str, op: &OpKey) -> Result<(), ThreadsError> {
         let g = self.guarded().await?;
         g.inner.release_continuity_key(key, op).await
@@ -385,7 +366,6 @@ pub(crate) struct LazyMap {
     endpoint: Arc<Endpoint>,
     inner: Arc<Mutex<Option<(Discovered, Arc<ThreadsSeatMap>)>>>,
     seat_view_error: SeatViewError,
-    seat_refusals: SeatRefusals,
 }
 
 impl LazyMap {
@@ -394,13 +374,7 @@ impl LazyMap {
             endpoint,
             inner: Arc::new(Mutex::new(None)),
             seat_view_error: SeatViewError::default(),
-            seat_refusals: SeatRefusals::default(),
         }
-    }
-
-    /// The slot holding the seats the last read refused one by one, for the `threads` status component.
-    pub(crate) fn seat_refusals(&self) -> SeatRefusals {
-        self.seat_refusals.clone()
     }
 
     /// The slot holding the last Rejected/Unsupported seat read, for the `threads` status component.
@@ -472,22 +446,10 @@ impl PaneSeatMap for LazyMap {
 
 #[async_trait::async_trait]
 impl ThreadsSeatView for LazyMap {
-    async fn inspect(
-        &self,
-        seats: &[ThreadsSeatRef],
-    ) -> Result<std::collections::BTreeMap<ThreadsSeatRef, SeatStatus>, ThreadsError> {
+    async fn inspect(&self, seats: &[ThreadsSeatRef]) -> Result<SeatInspect, ThreadsError> {
         let read = async {
             let g = self.map().await?;
-            let read = g.inner.inspect(seats).await;
-            if read.is_ok() {
-                *self.seat_refusals.lock().unwrap_or_else(|e| e.into_inner()) = g
-                    .inner
-                    .refusals()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-            }
-            read
+            g.inner.inspect(seats).await
         }
         .await;
         // A refusal is remembered for `status`; transient transport errors leave it as it was.

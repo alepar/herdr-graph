@@ -5,46 +5,22 @@
 //! ACKs with `herdr-graph request ack`. `ServiceAck` (cargo feature `threads-service-ack`): an ACK-required
 //! `send_request` whose receipts the liveness scan polls. Neither ever completes a request.
 use super::mutations::{bookkeeping_request, is_merged};
-use super::requests::{Destination, resolve_destination};
+use super::requests::{Destination, DestinationCache, resolve_destination};
 use crate::model::effect::{EffectKind, EffectRecord, EffectStatus};
 use crate::model::request::{DeliveryAttempt, ProcessingRequest, RequestStatus};
+use crate::model::transcript::TranscriptRecord;
 use crate::model::{ByteRange, HerdrPaneId, RequestId, Timestamp, TranscriptId};
 use crate::ports::store::StoreError;
-use crate::ports::threads::{
-    DeliveryCapability, OpKey, Severity, ThreadRef, ThreadsError, ThreadsPort,
-};
+use crate::ports::threads::{DeliveryCapability, OpKey, Severity, ThreadRef, ThreadsPort};
 use crate::ports::writer::Writer;
 use crate::reconcile::{DiffCx, EffectExecutor, EffectSource, ExecCx, ExecOutcome, PlannedEffect};
 use crate::store::layout;
 use crate::store::tree::TreeRead;
 use crate::threads::PaneSeatMap;
-use crate::threads::effects::Graph;
+use crate::threads::effects::{Graph, port_outcome};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-
-/// What delivery decided; the executor maps it to an effect outcome, the liveness scan just retries later.
-#[derive(Debug, Clone, PartialEq)]
-pub enum DeliverOutcome {
-    Done,
-    /// Retry later with backoff.
-    Transient(String),
-    /// Not deliverable yet (channel not created, panes not registered): wait without counting an attempt.
-    Deferred(String),
-    /// No longer implied by the committed state.
-    Obsolete,
-    Failed(String),
-}
-
-fn threads_outcome(e: ThreadsError) -> DeliverOutcome {
-    match e {
-        ThreadsError::ServiceBusy => DeliverOutcome::Transient("threads service busy".into()),
-        ThreadsError::Disconnected(m) => DeliverOutcome::Transient(m),
-        ThreadsError::Unsupported => {
-            DeliverOutcome::Failed("operation unsupported by this threads service".into())
-        }
-        ThreadsError::Rejected(m) => DeliverOutcome::Failed(m),
-    }
-}
 
 /// Everything a delivery needs, read from the committed tree before any await.
 #[derive(Debug, Clone)]
@@ -83,38 +59,49 @@ impl Prepared {
     }
 }
 
-/// Read what delivering `rq` needs. `Err` is the outcome when it cannot be delivered now.
-pub fn prepare(tree: &dyn TreeRead, rq: &ProcessingRequest) -> Result<Prepared, DeliverOutcome> {
-    let read = |e: StoreError| DeliverOutcome::Transient(format!("cannot read the graph: {e}"));
-    let g = Graph::load(tree).map_err(read)?;
-    let tr = layout::list_transcripts(tree)
-        .map_err(read)?
-        .into_iter()
-        .map(|(_, t)| t)
-        .find(|t| t.id == rq.transcript)
-        .ok_or(DeliverOutcome::Obsolete)?;
+/// Build `Prepared` from already-loaded graph, transcript and destination.
+pub(crate) fn prepare_with(
+    g: &Graph,
+    tr: &TranscriptRecord,
+    dest: Destination,
+    rq: &ProcessingRequest,
+) -> Result<Prepared, ExecOutcome> {
     let source_seat = tr
         .capture_attribution
         .as_ref()
         .map(|capture| capture.seat_name.clone())
         .unwrap_or_else(|| format!("{} (capture name unknown)", tr.seat));
-    match resolve_destination(&g, tree, &tr.seat).map_err(read)? {
+    match dest {
         Destination::Ready { thread, panes, .. } => Ok(Prepared {
             epoch: g.epoch.clone(),
             rq: rq.id.clone(),
             n: rq.delivery.attempts.len(),
-            transcript: tr.id,
-            path: tr.transcript_path,
+            transcript: tr.id.clone(),
+            path: tr.transcript_path.clone(),
             range: rq.range,
             source_seat,
             thread,
             panes,
         }),
-        Destination::Relaunch { .. } => Err(DeliverOutcome::Deferred(
+        Destination::Relaunch { .. } => Err(ExecOutcome::Deferred(
             "summarizer has no occupant yet".into(),
         )),
-        Destination::Undeliverable { reason, .. } => Err(DeliverOutcome::Deferred(reason.into())),
+        Destination::Undeliverable { reason, .. } => Err(ExecOutcome::Deferred(reason.into())),
     }
+}
+
+/// Read what delivering `rq` needs. `Err` is the outcome when it cannot be delivered now.
+pub fn prepare(tree: &dyn TreeRead, rq: &ProcessingRequest) -> Result<Prepared, ExecOutcome> {
+    let read = |e: StoreError| ExecOutcome::Transient(format!("cannot read the graph: {e}"));
+    let g = Graph::load(tree).map_err(read)?;
+    let loc = layout::locate(tree, &rq.transcript.to_any())
+        .map_err(read)?
+        .ok_or(ExecOutcome::Obsolete)?;
+    let tr = crate::store::record::read_toml::<TranscriptRecord>(tree, &loc.record_path)
+        .map_err(read)?
+        .ok_or(ExecOutcome::Obsolete)?;
+    let dest = resolve_destination(&g, tree, &tr.seat).map_err(read)?;
+    prepare_with(&g, &tr, dest, rq)
 }
 
 /// Sends requests through the threads port and records each attempt.
@@ -137,7 +124,7 @@ impl DeliveryCore {
         writer: &dyn Writer,
         now: Timestamp,
         retry: bool,
-    ) -> DeliverOutcome {
+    ) -> ExecOutcome {
         crate::threads::namespace::EXPECTED_EPOCH
             .scope(p.epoch.clone(), self.deliver_scoped(p, writer, now, retry))
             .await
@@ -148,13 +135,13 @@ impl DeliveryCore {
         writer: &dyn Writer,
         now: Timestamp,
         retry: bool,
-    ) -> DeliverOutcome {
+    ) -> ExecOutcome {
         let Some(thread) = p.thread.clone() else {
-            return DeliverOutcome::Deferred("summarizer channel not created yet".into());
+            return ExecOutcome::Deferred("summarizer channel not created yet".into());
         };
         let capability = match self.threads.delivery_capability().await {
             Ok(c) => c,
-            Err(e) => return threads_outcome(e),
+            Err(e) => return port_outcome(e),
         };
         let op_key = p.op_key();
         let message_id = match self.send(capability, &thread, p, &op_key, retry).await {
@@ -172,8 +159,8 @@ impl DeliveryCore {
             serde_json::json!({ "rq": p.rq, "expect_attempts": p.n, "attempt": attempt }),
         );
         match writer.admit(request) {
-            Ok(_) => DeliverOutcome::Done,
-            Err(e) => DeliverOutcome::Transient(format!("bookkeeping write: {e}")),
+            Ok(_) => ExecOutcome::Done,
+            Err(e) => ExecOutcome::Transient(format!("bookkeeping write: {e}")),
         }
     }
 
@@ -184,7 +171,7 @@ impl DeliveryCore {
         p: &Prepared,
         op_key: &OpKey,
         retry: bool,
-    ) -> Result<Option<String>, DeliverOutcome> {
+    ) -> Result<Option<String>, ExecOutcome> {
         match capability {
             #[cfg(feature = "threads-service-ack")]
             DeliveryCapability::ServiceAck => {
@@ -193,11 +180,11 @@ impl DeliveryCore {
                     match self.mapping.seat_for(pane).await {
                         Ok(Some(seat)) => recipients.push(seat),
                         Ok(None) => {}
-                        Err(e) => return Err(threads_outcome(e)),
+                        Err(e) => return Err(port_outcome(e)),
                     }
                 }
                 if recipients.is_empty() {
-                    return Err(DeliverOutcome::Deferred(
+                    return Err(ExecOutcome::Deferred(
                         "summarizer panes are not threads seats yet".into(),
                     ));
                 }
@@ -205,14 +192,14 @@ impl DeliveryCore {
                     .threads
                     .send_request(thread, &recipients, &p.body(retry), op_key)
                     .await
-                    .map_err(threads_outcome)?;
+                    .map_err(port_outcome)?;
                 Ok(Some(id.0))
             }
             _ => {
                 self.threads
                     .notify(thread, Severity::Warn, &p.body(retry), op_key)
                     .await
-                    .map_err(threads_outcome)?;
+                    .map_err(port_outcome)?;
                 Ok(None)
             }
         }
@@ -252,22 +239,20 @@ impl EffectSource for DeliverySource {
         let Ok(g) = Graph::load(cx.tree) else {
             return Vec::new();
         };
-        let Ok(transcripts) = layout::list_transcripts(cx.tree) else {
+        let Ok(transcript_list) = layout::list_transcripts(cx.tree) else {
             return Vec::new();
         };
+        let transcripts: BTreeMap<TranscriptId, TranscriptRecord> = transcript_list
+            .into_iter()
+            .map(|(_, t)| (t.id.clone(), t))
+            .collect();
+        let mut dests = DestinationCache::new(&g, cx.tree);
         let mut out = Vec::new();
         for rq in pending {
-            let Some(tr) = transcripts
-                .iter()
-                .map(|(_, t)| t)
-                .find(|t| t.id == rq.transcript)
-            else {
+            let Some(tr) = transcripts.get(&rq.transcript) else {
                 continue;
             };
-            if !matches!(
-                resolve_destination(&g, cx.tree, &tr.seat),
-                Ok(Destination::Ready { .. })
-            ) {
+            if !matches!(dests.resolve(&tr.seat), Ok(Destination::Ready { .. })) {
                 continue;
             }
             let object = rq.id.to_any();
@@ -347,18 +332,9 @@ impl EffectExecutor for DeliveryExecutor {
             }
             match prepare(cx.tree, &rq) {
                 Ok(p) => p,
-                Err(DeliverOutcome::Deferred(why)) => return ExecOutcome::Deferred(why),
-                Err(DeliverOutcome::Obsolete) => return ExecOutcome::Obsolete,
-                Err(DeliverOutcome::Transient(m)) => return ExecOutcome::Transient(m),
-                Err(other) => return ExecOutcome::Failed(format!("{other:?}")),
+                Err(outcome) => return outcome,
             }
         };
-        match self.core.deliver(&prepared, cx.writer, cx.now, false).await {
-            DeliverOutcome::Done => ExecOutcome::Done,
-            DeliverOutcome::Transient(m) => ExecOutcome::Transient(m),
-            DeliverOutcome::Deferred(m) => ExecOutcome::Deferred(m),
-            DeliverOutcome::Obsolete => ExecOutcome::Obsolete,
-            DeliverOutcome::Failed(m) => ExecOutcome::Failed(m),
-        }
+        self.core.deliver(&prepared, cx.writer, cx.now, false).await
     }
 }

@@ -10,25 +10,27 @@
 //!   reaches gets its request re-derived from committed state (the in-memory `SessionEnded` can be lost).
 //!
 //! The summarizer system_duty's own `/loop` scan is a convenience; this scan is the recovery mechanism.
-use super::delivery::{DeliverOutcome, Prepared, prepare};
-use super::mutations::{bookkeeping_request, covered_end, is_merged};
-use super::requests::stat_file;
+use super::delivery::{Prepared, prepare_with};
+use super::mutations::{bookkeeping_request, is_merged};
+use super::requests::{DestinationCache, stat_file};
 use super::{Transcripts, internal};
 use crate::daemon::registry::CommandError;
 use crate::model::Timestamp;
 use crate::model::effective::resolve_in;
 use crate::model::request::{ProcessingRequest, RequestStatus};
-use crate::model::{CloneId, NsId, TranscriptId};
+use crate::model::transcript::TranscriptRecord;
+use crate::model::{CloneId, NsId, RequestId, SeatId, TranscriptId};
 use crate::ports::threads::{MessageRef, OpKey, ReceiptState, Severity};
+use crate::reconcile::ExecOutcome;
 use crate::store::layout;
 use crate::threads::effects::Graph;
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 enum Action {
     Deliver { p: Prepared, retry: bool },
-    PollReceipt { rq: ProcessingRequest },
+    PollReceipt { rq: RequestId, msg_id: String },
     Remind { p: Prepared, rq: ProcessingRequest },
 }
 
@@ -66,63 +68,91 @@ impl Transcripts {
         let tuning = self.tuning();
         let actions: Vec<Action> = {
             let view = self.view().map_err(internal)?;
+            let requests = layout::list_requests(&view).map_err(internal)?;
             let mut out = Vec::new();
-            for (_, rq) in layout::list_requests(&view).map_err(internal)? {
-                if is_merged(&rq) {
-                    continue;
-                }
-                match rq.status {
-                    RequestStatus::Pending if rq.unresolved.is_none() => {
-                        if let Ok(p) = prepare(&view, &rq) {
-                            out.push(Action::Deliver { p, retry: false });
-                        }
+            if !requests.is_empty() {
+                let g = Graph::load(&view).map_err(internal)?;
+                let transcripts: BTreeMap<TranscriptId, TranscriptRecord> =
+                    layout::list_transcripts(&view)
+                        .map_err(internal)?
+                        .into_iter()
+                        .map(|(_, t)| (t.id.clone(), t))
+                        .collect();
+                let mut dests = DestinationCache::new(&g, &view);
+                for (_, rq) in requests {
+                    if is_merged(&rq) {
+                        continue;
                     }
-                    RequestStatus::Delivered => {
-                        if rq.delivery.message_id.is_some() {
-                            out.push(Action::PollReceipt { rq: rq.clone() });
+                    let mut prepare_rq = |rq: &ProcessingRequest| -> Option<Prepared> {
+                        let tr = transcripts.get(&rq.transcript)?;
+                        let dest = dests.resolve(&tr.seat).ok()?;
+                        prepare_with(&g, tr, dest, rq).ok()
+                    };
+                    match rq.status {
+                        RequestStatus::Pending if rq.unresolved.is_none() => {
+                            if let Some(p) = prepare_rq(&rq) {
+                                out.push(Action::Deliver { p, retry: false });
+                            }
                         }
-                        let Some(last) = last_attempt(&rq) else {
-                            continue;
-                        };
-                        let reminded = rq.delivery.reminded_at.is_some_and(|r| r >= last);
-                        if !reminded
-                            && now - last >= tuning.remind_after
-                            && let Ok(p) = prepare(&view, &rq)
-                        {
-                            out.push(Action::Remind { p, rq });
+                        RequestStatus::Delivered => {
+                            if let Some(msg_id) = rq.delivery.message_id.clone() {
+                                out.push(Action::PollReceipt {
+                                    rq: rq.id.clone(),
+                                    msg_id,
+                                });
+                            }
+                            let Some(last) = last_attempt(&rq) else {
+                                continue;
+                            };
+                            let reminded = rq.delivery.reminded_at.is_some_and(|r| r >= last);
+                            if !reminded
+                                && now - last >= tuning.remind_after
+                                && let Some(p) = prepare_rq(&rq)
+                            {
+                                out.push(Action::Remind { p, rq });
+                            }
                         }
+                        RequestStatus::Dispatched => {
+                            let base = [rq.delivery.dispatched_at, last_attempt(&rq)]
+                                .into_iter()
+                                .flatten()
+                                .max();
+                            if base.is_some_and(|b| now - b >= tuning.retry_after)
+                                && let Some(p) = prepare_rq(&rq)
+                            {
+                                out.push(Action::Deliver { p, retry: true });
+                            }
+                        }
+                        _ => {}
                     }
-                    RequestStatus::Dispatched => {
-                        let base = [rq.delivery.dispatched_at, last_attempt(&rq)]
-                            .into_iter()
-                            .flatten()
-                            .max();
-                        if base.is_some_and(|b| now - b >= tuning.retry_after)
-                            && let Ok(p) = prepare(&view, &rq)
-                        {
-                            out.push(Action::Deliver { p, retry: true });
-                        }
-                    }
-                    _ => {}
                 }
             }
             out
         };
+        let mut poll_rqs: Vec<(RequestId, String)> = Vec::new();
         for action in actions {
             match action {
                 Action::Deliver { p, retry } => {
                     match self.core.deliver(&p, &*self.writer, now, retry).await {
-                        DeliverOutcome::Done
-                        | DeliverOutcome::Deferred(_)
-                        | DeliverOutcome::Obsolete => {}
-                        DeliverOutcome::Transient(m) | DeliverOutcome::Failed(m) => {
+                        ExecOutcome::Done
+                        | ExecOutcome::Deferred(_)
+                        | ExecOutcome::DeferredUntil(_, _)
+                        | ExecOutcome::Obsolete
+                        | ExecOutcome::Unknown
+                        | ExecOutcome::BlockedNeedsHuman => {}
+                        ExecOutcome::Transient(m)
+                        | ExecOutcome::Failed(m)
+                        | ExecOutcome::NeedsRevision(m) => {
                             eprintln!("herdr-graph: transcripts: delivery of {} failed: {m}", p.rq);
                         }
                     }
                 }
-                Action::PollReceipt { rq } => self.poll_receipt(&rq).await,
+                Action::PollReceipt { rq, msg_id } => poll_rqs.push((rq, msg_id)),
                 Action::Remind { p, rq } => self.remind(&p, &rq, now).await,
             }
+        }
+        if !poll_rqs.is_empty() {
+            self.poll_receipts(&poll_rqs).await;
         }
         Ok(())
     }
@@ -141,11 +171,13 @@ impl Transcripts {
                 .into_iter()
                 .map(|(_, t)| t)
                 .collect();
-            let requests: Vec<_> = layout::list_requests(&view)
-                .map_err(internal)?
-                .into_iter()
-                .map(|(_, r)| r)
-                .collect();
+            let mut max_req_end: BTreeMap<TranscriptId, u64> = BTreeMap::new();
+            for (_, r) in layout::list_requests(&view).map_err(internal)? {
+                if r.status != RequestStatus::Unresolved {
+                    let e = max_req_end.entry(r.transcript).or_insert(0);
+                    *e = (*e).max(r.range.end);
+                }
+            }
             // The watcher owns every file a clone's current occupant is writing.
             let live: HashSet<PathBuf> = g
                 .clones
@@ -159,6 +191,7 @@ impl Transcripts {
                         .clone()
                 })
                 .collect();
+            let mut summaries: BTreeMap<SeatId, bool> = BTreeMap::new();
             let mut out: Vec<Candidate> = Vec::new();
             for clone in g.clones.values() {
                 for s in clone.sessions.iter().filter(|s| s.ended.is_some()) {
@@ -168,7 +201,15 @@ impl Transcripts {
                     let Some(seat) = g.seats.get(&clone.seat) else {
                         continue;
                     };
-                    if !resolve_in(&view, seat).map_err(internal)?.summaries {
+                    let enabled = match summaries.get(&seat.id) {
+                        Some(&v) => v,
+                        None => {
+                            let v = resolve_in(&view, seat).map_err(internal)?.summaries;
+                            summaries.insert(seat.id.clone(), v);
+                            v
+                        }
+                    };
+                    if !enabled {
                         continue;
                     }
                     // A resumed session has the native id of the first but its own `NsId`: fall back to the
@@ -187,13 +228,14 @@ impl Transcripts {
                     let gate = match (tr, &s.transcript_path) {
                         (None, _) => Some(None),
                         (Some(tr), Some(p)) => stat_file(p).ok().and_then(|state| {
-                            let own: Vec<_> = requests
+                            let cov = tr
+                                .coverage
                                 .iter()
-                                .filter(|r| r.transcript == tr.id)
-                                .cloned()
-                                .collect();
-                            (state.aligned > covered_end(tr, &own))
-                                .then_some(Some((tr.id.clone(), state.aligned)))
+                                .map(|r| r.end)
+                                .chain(max_req_end.get(&tr.id).copied())
+                                .max()
+                                .unwrap_or(0);
+                            (state.aligned > cov).then_some(Some((tr.id.clone(), state.aligned)))
                         }),
                         (Some(_), None) => None,
                     };
@@ -243,34 +285,44 @@ impl Transcripts {
         Ok(asked)
     }
 
-    /// A service receipt that reports an acknowledgement records `dispatched_at` (still not success).
-    async fn poll_receipt(&self, rq: &ProcessingRequest) {
-        let Some(id) = rq.delivery.message_id.clone() else {
+    /// Batch-poll service receipts and record `dispatched_at` (still not success) for acknowledged ones.
+    async fn poll_receipts(&self, rqs: &[(RequestId, String)]) {
+        let ids: Vec<MessageRef> = rqs
+            .iter()
+            .map(|(_, id)| id.as_str())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|id| MessageRef(id.to_owned()))
+            .collect();
+        let Ok(receipts) = self.threads.receipt_state(&ids).await else {
             return;
         };
-        let receipts = match self.threads.receipt_state(&[MessageRef(id)]).await {
-            Ok(r) => r,
-            Err(_) => return,
-        };
-        let acked = receipts
-            .iter()
-            .flat_map(|m| m.recipients.iter())
-            .find_map(|r| match &r.state {
-                ReceiptState::Acknowledged { at } => Some(*at),
-                _ => None,
-            });
-        if let Some(at) = acked
-            && let Err(e) = self
+        let acked_by_msg: HashMap<String, Timestamp> = receipts
+            .into_iter()
+            .filter_map(|m| {
+                let at = m.recipients.iter().find_map(|r| match &r.state {
+                    ReceiptState::Acknowledged { at } => Some(*at),
+                    _ => None,
+                })?;
+                Some((m.message.0, at))
+            })
+            .collect();
+        for (rq_id, msg_id) in rqs {
+            let Some(&at) = acked_by_msg.get(msg_id) else {
+                continue;
+            };
+            if let Err(e) = self
                 .commit(bookkeeping_request(
                     "request_ack",
-                    json!({ "rq": rq.id, "at": at }),
+                    json!({ "rq": rq_id, "at": at }),
                 ))
                 .await
-        {
-            eprintln!(
-                "herdr-graph: transcripts: cannot record receipt of {}: {}",
-                rq.id, e.message
-            );
+            {
+                eprintln!(
+                    "herdr-graph: transcripts: cannot record receipt of {rq_id}: {}",
+                    e.message
+                );
+            }
         }
     }
 

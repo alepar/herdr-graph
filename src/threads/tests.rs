@@ -256,7 +256,6 @@ struct Fx {
     journal: Arc<Journal>,
     clock: Arc<ManualClock>,
     rec: Arc<Reconciler>,
-    herdr: Arc<FakeHerdr>,
     threads: Arc<FakeThreads>,
     map: Arc<FakePaneSeatMap>,
     seats: Arc<FakeThreadsSeatView>,
@@ -325,7 +324,6 @@ fn fx() -> Fx {
         journal,
         clock,
         rec,
-        herdr,
         threads,
         map,
         seats,
@@ -3072,7 +3070,7 @@ async fn fake_seat_view_errors_are_errors() {
     );
     let read = view.inspect(&[a.clone(), b.clone()]).await.unwrap();
     assert_eq!(
-        read[&a],
+        read.statuses[&a],
         SeatStatus::Retired {
             kind: RetirementKind::Final,
             keyed: true,
@@ -3080,7 +3078,7 @@ async fn fake_seat_view_errors_are_errors() {
         }
     );
     assert_eq!(
-        read[&b],
+        read.statuses[&b],
         SeatStatus::Unresolved,
         "an unset seat reads Unresolved"
     );
@@ -4553,7 +4551,7 @@ fn close_seat_in_fake(fx: &Fx, seat: &str) {
 /// Commit the `seat_fact` SeatObservation derives from the fake seat view's current read of `seat`.
 async fn commit_seat_read(fx: &Fx, clone: &CloneId, seat: &str) {
     let read = fx.seats.inspect(&[seat_ref(seat)]).await.unwrap();
-    let state = match &read[&seat_ref(seat)] {
+    let state = match &read.statuses[&seat_ref(seat)] {
         SeatStatus::Retired {
             kind,
             keyed,
@@ -4651,7 +4649,11 @@ async fn backfilled_clone_is_bound_then_closes_reversibly() {
         .unwrap();
     close_seat_in_fake(&fx, "seat-C");
     assert_eq!(
-        fx.seats.inspect(&[seat_ref("seat-C")]).await.unwrap()[&seat_ref("seat-C")],
+        fx.seats
+            .inspect(&[seat_ref("seat-C")])
+            .await
+            .unwrap()
+            .statuses[&seat_ref("seat-C")],
         final_read()
     );
 }

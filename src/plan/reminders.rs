@@ -203,7 +203,6 @@ pub fn register_loop(reg: &mut Registry, sched: Arc<ReminderScheduler>, period: 
 /// Test double for the threads port, shared with the `ops` tests.
 #[cfg(test)]
 pub(crate) mod stub {
-    use crate::model::clone::InvitationState;
     use crate::model::clone::InviteConstraint;
     use crate::ports::threads::*;
     use std::sync::Mutex;
@@ -240,11 +239,11 @@ pub(crate) mod stub {
         ) -> Result<(), ThreadsError> {
             Err(ThreadsError::Unsupported)
         }
-        async fn membership(
+        async fn membership_detail(
             &self,
             _: &ThreadRef,
             _: &ThreadsSeatRef,
-        ) -> Result<Option<InvitationState>, ThreadsError> {
+        ) -> Result<Option<MembershipDetail>, ThreadsError> {
             Err(ThreadsError::Unsupported)
         }
         async fn notify(

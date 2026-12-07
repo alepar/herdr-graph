@@ -6,13 +6,14 @@ use crate::model::OpId;
 use crate::model::common::SystemDuty;
 use crate::model::effective::resolve_in;
 use crate::model::request::{ProcessingRequest, RequestStatus};
-use crate::model::{ByteRange, CloneId, HerdrPaneId, SeatId};
+use crate::model::{ByteRange, CloneId, HerdrPaneId, SeatId, TeamspaceId};
 use crate::ports::store::StoreError;
 use crate::ports::threads::ThreadRef;
 use crate::store::layout;
 use crate::store::tree::TreeRead;
 use crate::threads::effects::Graph;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
@@ -58,6 +59,124 @@ impl Destination {
     }
 }
 
+/// Per-teamspace memoized summarizer destination lookup for one committed tree.
+pub(crate) struct DestinationCache<'a> {
+    g: &'a Graph,
+    tree: &'a dyn TreeRead,
+    by_team: HashMap<TeamspaceId, Destination>,
+    summarizer_seat: Option<Option<SeatId>>,
+}
+
+impl<'a> DestinationCache<'a> {
+    pub fn new(g: &'a Graph, tree: &'a dyn TreeRead) -> Self {
+        Self {
+            g,
+            tree,
+            by_team: HashMap::new(),
+            summarizer_seat: None,
+        }
+    }
+
+    pub fn resolve(&mut self, source_seat: &SeatId) -> Result<Destination, StoreError> {
+        let Some(source) = self.g.seats.get(source_seat) else {
+            return Ok(Destination::Undeliverable {
+                seat: None,
+                reason: NO_DESTINATION,
+            });
+        };
+        if let Some(cached) = self.by_team.get(&source.teamspace) {
+            return Ok(cached.clone());
+        }
+        let dest = self.resolve_teamspace(&source.teamspace)?;
+        self.by_team.insert(source.teamspace.clone(), dest.clone());
+        Ok(dest)
+    }
+
+    fn resolve_teamspace(&mut self, teamspace: &TeamspaceId) -> Result<Destination, StoreError> {
+        let mut candidates = Vec::new();
+        for seat in self.g.seats.values().filter(|s| s.teamspace == *teamspace) {
+            if seat.lifecycle == crate::model::common::Lifecycle::Retired {
+                continue;
+            }
+            if resolve_in(self.tree, seat)?.system_duty == Some(SystemDuty::Summarizer) {
+                candidates.push(seat);
+            }
+        }
+        candidates.sort_by(|a, b| a.id.cmp(&b.id));
+        let dest = match candidates.first() {
+            Some(seat) => *seat,
+            None => {
+                let fallback = match &self.summarizer_seat {
+                    Some(s) => s.clone(),
+                    None => {
+                        let s = layout::read_graph(self.tree)?.summarizer_seat;
+                        self.summarizer_seat = Some(s.clone());
+                        s
+                    }
+                };
+                match fallback.and_then(|id| self.g.seats.get(&id)) {
+                    Some(seat) => seat,
+                    None => {
+                        return Ok(Destination::Undeliverable {
+                            seat: None,
+                            reason: NO_DESTINATION,
+                        });
+                    }
+                }
+            }
+        };
+        use crate::model::common::Lifecycle;
+        if dest.lifecycle == Lifecycle::Retired {
+            return Ok(Destination::Undeliverable {
+                seat: Some(dest.id.clone()),
+                reason: SUMMARIZER_RETIRED,
+            });
+        }
+        if !self.g.seat_active(dest) {
+            return Ok(Destination::Undeliverable {
+                seat: Some(dest.id.clone()),
+                reason: SUMMARIZER_DORMANT,
+            });
+        }
+        let mut clones: Vec<_> = self
+            .g
+            .clones
+            .values()
+            .filter(|c| c.seat == dest.id && self.g.clone_active(c))
+            .collect();
+        clones.sort_by(|a, b| a.id.cmp(&b.id));
+        if clones.is_empty() {
+            return Ok(Destination::Undeliverable {
+                seat: Some(dest.id.clone()),
+                reason: SUMMARIZER_NO_CLONES,
+            });
+        }
+        let occupied: Vec<_> = clones.iter().filter(|c| c.occupant.is_some()).collect();
+        if occupied.is_empty() {
+            let authority = dest
+                .activation
+                .last_op
+                .clone()
+                .unwrap_or_else(|| OpId::from_ulid(ulid::Ulid::nil()));
+            return Ok(Destination::Relaunch {
+                seat: dest.id.clone(),
+                seat_name: dest.name.clone(),
+                clone: clones[0].id.clone(),
+                authority,
+            });
+        }
+        Ok(Destination::Ready {
+            seat: dest.id.clone(),
+            seat_name: dest.name.clone(),
+            thread: dest.channel.thread_id.clone().map(ThreadRef),
+            panes: occupied
+                .iter()
+                .filter_map(|c| c.runtime.bound.as_ref().and_then(|b| b.pane_id.clone()))
+                .collect(),
+        })
+    }
+}
+
 /// The teamspace's oldest non-retired seat with effective `system_duty = summarizer` (ties by id), else
 /// `graph.toml summarizer_seat`. A retired summarizer is never activated (retirement precedence).
 pub(crate) fn resolve_destination(
@@ -65,85 +184,7 @@ pub(crate) fn resolve_destination(
     tree: &dyn TreeRead,
     source_seat: &SeatId,
 ) -> Result<Destination, StoreError> {
-    let Some(source) = g.seats.get(source_seat) else {
-        return Ok(Destination::Undeliverable {
-            seat: None,
-            reason: NO_DESTINATION,
-        });
-    };
-    let mut candidates = Vec::new();
-    for seat in g.seats.values().filter(|s| s.teamspace == source.teamspace) {
-        if seat.lifecycle == crate::model::common::Lifecycle::Retired {
-            continue;
-        }
-        if resolve_in(tree, seat)?.system_duty == Some(SystemDuty::Summarizer) {
-            candidates.push(seat);
-        }
-    }
-    candidates.sort_by(|a, b| a.id.cmp(&b.id));
-    let dest = match candidates.first() {
-        Some(seat) => *seat,
-        None => match layout::read_graph(tree)?
-            .summarizer_seat
-            .and_then(|id| g.seats.get(&id))
-        {
-            Some(seat) => seat,
-            None => {
-                return Ok(Destination::Undeliverable {
-                    seat: None,
-                    reason: NO_DESTINATION,
-                });
-            }
-        },
-    };
-    use crate::model::common::Lifecycle;
-    if dest.lifecycle == Lifecycle::Retired {
-        return Ok(Destination::Undeliverable {
-            seat: Some(dest.id.clone()),
-            reason: SUMMARIZER_RETIRED,
-        });
-    }
-    if !g.seat_active(dest) {
-        return Ok(Destination::Undeliverable {
-            seat: Some(dest.id.clone()),
-            reason: SUMMARIZER_DORMANT,
-        });
-    }
-    let mut clones: Vec<_> = g
-        .clones
-        .values()
-        .filter(|c| c.seat == dest.id && g.clone_active(c))
-        .collect();
-    clones.sort_by(|a, b| a.id.cmp(&b.id));
-    if clones.is_empty() {
-        return Ok(Destination::Undeliverable {
-            seat: Some(dest.id.clone()),
-            reason: SUMMARIZER_NO_CLONES,
-        });
-    }
-    let occupied: Vec<_> = clones.iter().filter(|c| c.occupant.is_some()).collect();
-    if occupied.is_empty() {
-        let authority = dest
-            .activation
-            .last_op
-            .clone()
-            .unwrap_or_else(|| OpId::from_ulid(ulid::Ulid::nil()));
-        return Ok(Destination::Relaunch {
-            seat: dest.id.clone(),
-            seat_name: dest.name.clone(),
-            clone: clones[0].id.clone(),
-            authority,
-        });
-    }
-    Ok(Destination::Ready {
-        seat: dest.id.clone(),
-        seat_name: dest.name.clone(),
-        thread: dest.channel.thread_id.clone().map(ThreadRef),
-        panes: occupied
-            .iter()
-            .filter_map(|c| c.runtime.bound.as_ref().and_then(|b| b.pane_id.clone()))
-            .collect(),
-    })
+    DestinationCache::new(g, tree).resolve(source_seat)
 }
 
 /// A transcript file as the watcher and request creation see it.
@@ -193,13 +234,14 @@ pub struct RequestRow {
 impl RequestRow {
     /// `rq  status  tr  range  destination  undeliverable?`
     pub fn render(&self) -> String {
-        let status = serde_json::to_value(self.status)
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_owned))
-            .unwrap_or_default();
         let mut line = format!(
             "{}  {}  {}  {}-{}  {}",
-            self.id, status, self.transcript, self.range.start, self.range.end, self.destination
+            self.id,
+            self.status.as_str(),
+            self.transcript,
+            self.range.start,
+            self.range.end,
+            self.destination
         );
         if let Some(u) = &self.undeliverable {
             line.push_str(&format!("  undeliverable: {u}"));
@@ -248,13 +290,14 @@ pub fn list_view(tree: &dyn TreeRead, filter: ListFilter) -> Result<Vec<RequestR
         .into_iter()
         .map(|(_, t)| (t.id.clone(), t))
         .collect();
+    let mut dests = DestinationCache::new(&g, tree);
     let mut rows = Vec::new();
     for (_, r) in layout::list_requests(tree)? {
         if !filter.keeps(&r) {
             continue;
         }
         let destination = match transcripts.get(&r.transcript) {
-            Some(t) => resolve_destination(&g, tree, &t.seat)?.label(),
+            Some(t) => dests.resolve(&t.seat)?.label(),
             None => "-".into(),
         };
         rows.push(RequestRow {

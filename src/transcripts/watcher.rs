@@ -5,14 +5,16 @@
 //!   session on it is running (resume append) and has settled (the same size two passes in a row): request
 //!   the new bytes only;
 //! * the identity at a path changed (the file was replaced): a fresh `tr_` with empty coverage.
-use super::mutations::covered_end;
 use super::requests::stat_file;
 use super::{Transcripts, internal};
 use crate::daemon::registry::CommandError;
 use crate::model::common::CloneLifecycle;
 use crate::model::effective::resolve_in;
+use crate::model::request::RequestStatus;
+use crate::model::{SeatId, TranscriptId};
 use crate::store::layout;
 use crate::threads::effects::Graph;
+use std::collections::BTreeMap;
 
 impl Transcripts {
     /// Record one observation of a transcript's aligned size; true when the previous observation saw the same
@@ -35,22 +37,34 @@ impl Transcripts {
             clone: crate::model::CloneId,
             ns: crate::model::NsId,
             path: std::path::PathBuf,
-            tr: Option<crate::model::transcript::TranscriptRecord>,
+            tr: Option<TranscriptId>,
             covered: u64,
         }
         let candidates: Vec<Candidate> = {
             let view = self.view().map_err(internal)?;
             let g = Graph::load(&view).map_err(internal)?;
-            let transcripts: Vec<_> = layout::list_transcripts(&view)
-                .map_err(internal)?
-                .into_iter()
-                .map(|(_, t)| t)
-                .collect();
-            let requests: Vec<_> = layout::list_requests(&view)
-                .map_err(internal)?
-                .into_iter()
-                .map(|(_, r)| r)
-                .collect();
+            let mut by_path_seat: BTreeMap<
+                (std::path::PathBuf, SeatId),
+                crate::model::transcript::TranscriptRecord,
+            > = BTreeMap::new();
+            for (_, t) in layout::list_transcripts(&view).map_err(internal)? {
+                let key = (t.transcript_path.clone(), t.seat.clone());
+                match by_path_seat.get_mut(&key) {
+                    Some(prev) if t.id > prev.id => *prev = t,
+                    None => {
+                        by_path_seat.insert(key, t);
+                    }
+                    _ => {}
+                }
+            }
+            let mut max_req_end: BTreeMap<TranscriptId, u64> = BTreeMap::new();
+            for (_, r) in layout::list_requests(&view).map_err(internal)? {
+                if r.status != RequestStatus::Unresolved {
+                    let e = max_req_end.entry(r.transcript).or_insert(0);
+                    *e = (*e).max(r.range.end);
+                }
+            }
+            let mut summaries: BTreeMap<SeatId, bool> = BTreeMap::new();
             let mut out = Vec::new();
             for clone in g
                 .clones
@@ -70,30 +84,33 @@ impl Transcripts {
                 let Some(seat) = g.seats.get(&clone.seat) else {
                     continue;
                 };
-                if !resolve_in(&view, seat).map_err(internal)?.summaries {
+                let enabled = match summaries.get(&seat.id) {
+                    Some(&v) => v,
+                    None => {
+                        let v = resolve_in(&view, seat).map_err(internal)?.summaries;
+                        summaries.insert(seat.id.clone(), v);
+                        v
+                    }
+                };
+                if !enabled {
                     continue;
                 }
-                let tr = transcripts
-                    .iter()
-                    .filter(|t| t.transcript_path == path && t.seat == clone.seat)
-                    .max_by(|a, b| a.id.cmp(&b.id))
-                    .cloned();
+                let tr = by_path_seat.get(&(path.clone(), clone.seat.clone()));
                 let covered = tr
-                    .as_ref()
                     .map(|t| {
-                        let own: Vec<_> = requests
+                        t.coverage
                             .iter()
-                            .filter(|r| r.transcript == t.id)
-                            .cloned()
-                            .collect();
-                        covered_end(t, &own)
+                            .map(|r| r.end)
+                            .chain(max_req_end.get(&t.id).copied())
+                            .max()
+                            .unwrap_or(0)
                     })
                     .unwrap_or(0);
                 out.push(Candidate {
                     clone: clone.id.clone(),
                     ns: ns.id.clone(),
                     path,
-                    tr,
+                    tr: tr.map(|t| t.id.clone()),
                     covered,
                 });
             }
@@ -110,10 +127,10 @@ impl Transcripts {
                     .await?;
                 continue;
             }
-            let Some(tr) = &c.tr else { continue };
+            let Some(tr_id) = &c.tr else { continue };
             // Settled: a transcript that is still being written has no boundary yet.
             if state.aligned > c.covered && settled {
-                self.request_for(&c.clone, &c.ns, Some(c.path.clone()), Some(&tr.id), false)
+                self.request_for(&c.clone, &c.ns, Some(c.path.clone()), Some(tr_id), false)
                     .await?;
             }
         }

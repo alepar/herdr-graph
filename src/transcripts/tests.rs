@@ -2696,12 +2696,12 @@ mod service_ack {
         ) -> Result<(), ThreadsError> {
             self.inner.invite(t, s, c, k).await
         }
-        async fn membership(
+        async fn membership_detail(
             &self,
             t: &ThreadRef,
             s: &ThreadsSeatRef,
-        ) -> Result<Option<crate::model::clone::InvitationState>, ThreadsError> {
-            self.inner.membership(t, s).await
+        ) -> Result<Option<MembershipDetail>, ThreadsError> {
+            self.inner.membership_detail(t, s).await
         }
         async fn notify(
             &self,

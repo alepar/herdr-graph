@@ -137,14 +137,15 @@ fn find_transcript(
         .max_by(|a, b| a.id.cmp(&b.id)))
 }
 
-fn find_transcript_by_id(
+fn read_transcript(
     tree: &dyn TreeRead,
     id: &TranscriptId,
-) -> Result<Option<TranscriptRecord>, StoreError> {
-    Ok(layout::list_transcripts(tree)?
-        .into_iter()
-        .map(|(_, t)| t)
-        .find(|t| &t.id == id))
+) -> Result<(crate::ports::store::RepoPath, TranscriptRecord), MutationError> {
+    let path = existing_path(tree, &id.to_any(), "object_missing")?;
+    match crate::store::record::read_toml::<TranscriptRecord>(tree, &path)? {
+        Some(r) => Ok((path, r)),
+        None => Err(reject("object_missing", format!("{id} does not exist"))),
+    }
 }
 
 struct TranscriptSpec<'a> {
@@ -343,8 +344,7 @@ impl Mutation for RequestCreate {
         }
         let seat = seat_of(cx, &a.clone)?;
         let tr = match &a.tr {
-            Some(id) => find_transcript_by_id(&cx.tree, id)?
-                .ok_or_else(|| reject("object_missing", format!("{id} does not exist")))?,
+            Some(id) => read_transcript(&cx.tree, id)?.1,
             None => ensure_transcript(
                 cx,
                 &TranscriptSpec {
@@ -619,9 +619,10 @@ impl Mutation for RequestComplete {
                 ),
             ));
         }
+        let (tr_path, mut tr) = read_transcript(&cx.tree, &rq.transcript)?;
         let output_ref = match (&a.output_ref, &a.summary_b64) {
             (Some(o), None) => o.clone(),
-            (None, Some(b64)) => match write_summary(cx, &rq, &a, b64)? {
+            (None, Some(b64)) => match write_summary(cx, &rq, &tr, &a, b64)? {
                 SummaryWrite::Written(rel) => rel,
                 SummaryWrite::AlreadyDone => {
                     return Ok(noop(format!(
@@ -646,9 +647,6 @@ impl Mutation for RequestComplete {
         let tr_id = rq.transcript.clone();
         cx.tree.put_record(path, &mut rq)?;
 
-        let Some(mut tr) = find_transcript_by_id(&cx.tree, &tr_id)? else {
-            return Err(reject("object_missing", format!("{tr_id} does not exist")));
-        };
         tr.coverage = merge_coverage(&tr.coverage, a.covered);
         let requested: Vec<ByteRange> = requests_of(&cx.tree, &tr_id)?
             .into_iter()
@@ -656,7 +654,6 @@ impl Mutation for RequestComplete {
             .map(|r| r.range)
             .collect();
         tr.gaps = gaps(&requested, &tr.coverage);
-        let tr_path = existing_path(&cx.tree, &tr.id.to_any(), "object_missing")?;
         cx.tree.put_record(tr_path, &mut tr)?;
         Ok(noop(format!(
             "{} completed covering {}-{}",
@@ -677,6 +674,7 @@ enum SummaryWrite {
 fn write_summary(
     cx: &mut MutationCx<'_>,
     rq: &ProcessingRequest,
+    tr: &TranscriptRecord,
     a: &CompleteArgs,
     b64: &str,
 ) -> Result<SummaryWrite, MutationError> {
@@ -687,12 +685,6 @@ fn write_summary(
             "the summary is not valid UTF-8 text".into(),
         ));
     }
-    let Some(tr) = find_transcript_by_id(&cx.tree, &rq.transcript)? else {
-        return Err(reject(
-            "object_missing",
-            format!("{} does not exist", rq.transcript),
-        ));
-    };
     let Some(loc) = cx.tree.locate(&tr.seat.to_any())? else {
         return Err(reject(
             "object_missing",

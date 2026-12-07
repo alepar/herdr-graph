@@ -852,6 +852,7 @@ impl Tier5 {
             .inspect(std::slice::from_ref(seat))
             .await
             .ok()?
+            .statuses
             .remove(seat)
     }
 
