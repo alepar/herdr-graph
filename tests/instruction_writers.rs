@@ -65,6 +65,8 @@ fn std_fs_writers_are_inventoried() {
         "src/bootstrap/setup_claude.rs",
         // daemon.lock / daemon log under the instance's .graph-local/ state dir.
         "src/daemon/ensure.rs",
+        // test-support-only PersistentFakeHerdr state file (never an InstructionSource path).
+        "src/daemon/fakes.rs",
         "src/daemon/lock.rs",
         // removes the daemon socket under .graph-local/.
         "src/daemon/mod.rs",
@@ -134,7 +136,7 @@ fn instruction_source_writers_are_inventoried() {
         // first-seat plan kinds committed by apply; graph.toml is not an InstructionSource path.
         "src/plan/managers/mod.rs",
         // template kinds write under templates/ only.
-        "src/templates/kinds.rs",
+        "src/templates/kinds/common.rs",
         // TombstoneDone deletes only a purge-tombstone clone record (clone.toml), never an instruction path.
         "src/threads/assignment.rs",
         // threads reconnect writes mutations/threads-reconnect/ and the namespace marker.

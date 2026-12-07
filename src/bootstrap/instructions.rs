@@ -4,17 +4,18 @@ use crate::model::application::ApplicationRecord;
 use crate::model::seat::SeatRecord;
 use crate::model::template::{TemplateMember, TemplateRecord};
 use crate::model::{CommitId, SeatId};
-use crate::ports::store::{DirEntry, EntryKind, ObjectLocation, RepoPath, StoreError, unresolved};
+use crate::ports::store::{ObjectLocation, RepoPath, StoreError, unresolved};
 use crate::store::instruction_source::{
     self as source, InstructionError, InstructionScope, ListedFile, check_content,
 };
 use crate::store::layout;
 use crate::store::record::read_toml;
 use crate::store::slug::slugify;
+pub use crate::store::tree::PatchedTree;
 use crate::store::tree::TreeRead;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 /// Conservative hook-output cap in bytes (spec §4.4). No documented Claude Code hook output limit was found
 /// (`claude --help`, installed binary), so the 9000 default stands.
@@ -40,10 +41,12 @@ pub struct Part {
 
 /// The digest of a rendered part body: `sha256:` and lowercase hex of the SHA-256 of `body`'s bytes.
 pub fn part_digest(body: &str) -> String {
+    use std::fmt::Write;
     let hash = Sha256::digest(body.as_bytes());
-    let mut out = String::from("sha256:");
+    let mut out = String::with_capacity(7 + 64);
+    out.push_str("sha256:");
     for b in hash {
-        out.push_str(&format!("{b:02x}"));
+        let _ = write!(out, "{b:02x}");
     }
     out
 }
@@ -271,12 +274,9 @@ impl Collector {
         f: &ListedFile,
     ) -> Result<(), StoreError> {
         let path = f.path.as_str();
-        let body = match listed_finding(tree, f)? {
-            Some(finding) => Some(self.skip(path, finding.reason)),
-            None if self.build_parts => tree
-                .read_file(&f.path)?
-                .map(|b| String::from_utf8_lossy(&b).into_owned()),
-            None => None,
+        let body = match &f.name {
+            Err(e) => Some(self.skip(path, e.to_string())),
+            Ok(_) => self.read_text(tree, &f.path)?,
         };
         if let Some(body) = body {
             self.add(format!("{scope_word} {}", f.rel), path, body);
@@ -486,23 +486,23 @@ fn marker(labels: &[String]) -> String {
 
 /// Hook output within `cap` bytes (spec §4.4): the most specific parts that fit, in render order.
 pub fn fit_hook(r: &RenderedInstructions, cap: usize) -> HookFit {
-    let full_size = hook_size(r);
-    let head = format!(
-        "{}\n{}\n",
-        hook_header(r),
-        revision_line(&r.seat_name, &r.seat, short_rev(&r.rev))
-    );
-    let blocks: Vec<String> = r.parts.iter().map(|p| format!("\n{}", block(p))).collect();
-    let labels: Vec<String> = r.parts.iter().map(|p| p.label.clone()).collect();
+    let header = hook_header(r);
+    let full_size = header.len() + 1 + r.text.len();
     if full_size <= cap || r.parts.is_empty() {
         return HookFit {
-            text: format!("{}\n{}", hook_header(r), r.text),
+            text: format!("{header}\n{}", r.text),
             full_size,
             omitted: vec![],
             cut: None,
             cut_body_bytes: None,
         };
     }
+    let head = format!(
+        "{header}\n{}\n",
+        revision_line(&r.seat_name, &r.seat, short_rev(&r.rev))
+    );
+    let blocks: Vec<String> = r.parts.iter().map(|p| format!("\n{}", block(p))).collect();
+    let labels: Vec<String> = r.parts.iter().map(|p| p.label.clone()).collect();
     let tail_len = |omitted: &[String]| 2 + marker(omitted).len();
     let mut start = blocks.len();
     let mut used = head.len();
@@ -602,71 +602,6 @@ pub fn cap_warning(
         .collect::<Vec<_>>()
         .join("; ");
     Ok(Some(format!("{head}; {tail}")))
-}
-
-/// A committed tree with pending file edits laid over it (reads only; used to size hooks before a plan applies).
-pub struct PatchedTree<'a> {
-    base: &'a dyn TreeRead,
-    patches: BTreeMap<RepoPath, Option<Vec<u8>>>,
-}
-
-impl<'a> PatchedTree<'a> {
-    pub fn new(base: &'a dyn TreeRead) -> Self {
-        Self {
-            base,
-            patches: BTreeMap::new(),
-        }
-    }
-    pub fn put(&mut self, p: RepoPath, b: Vec<u8>) {
-        self.patches.insert(p, Some(b));
-    }
-    pub fn delete(&mut self, p: RepoPath) {
-        self.patches.insert(p, None);
-    }
-}
-
-impl TreeRead for PatchedTree<'_> {
-    fn read_file(&self, p: &RepoPath) -> Result<Option<Vec<u8>>, StoreError> {
-        match self.patches.get(p) {
-            Some(patch) => Ok(patch.clone()),
-            None => self.base.read_file(p),
-        }
-    }
-
-    fn list_dir(&self, p: &RepoPath) -> Result<Vec<DirEntry>, StoreError> {
-        let mut entries: BTreeMap<String, EntryKind> = self
-            .base
-            .list_dir(p)?
-            .into_iter()
-            .map(|e| (e.name, e.kind))
-            .collect();
-        let prefix = if p.as_str().is_empty() {
-            String::new()
-        } else {
-            format!("{}/", p.as_str())
-        };
-        for (path, patch) in &self.patches {
-            let Some(rest) = path.as_str().strip_prefix(&prefix) else {
-                continue;
-            };
-            match (rest.split_once('/'), patch) {
-                (None, Some(_)) => {
-                    entries.insert(rest.to_owned(), EntryKind::File);
-                }
-                (None, None) => {
-                    entries.remove(rest);
-                }
-                (Some((dir, _)), Some(_)) => {
-                    entries.entry(dir.to_owned()).or_insert(EntryKind::Dir);
-                }
-                (Some(_), None) => {}
-            }
-        }
-        Ok(entries
-            .into_iter()
-            .map(|(name, kind)| DirEntry { name, kind })
-            .collect())
-    }
 }
 
 /// The plan warning for a seat whose hook output cannot be sized because a reference does not resolve.

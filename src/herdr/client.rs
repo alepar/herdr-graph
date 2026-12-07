@@ -59,8 +59,7 @@ pub fn agent_names(label: Option<&str>, kind: &str, pane: &HerdrPaneId) -> [Stri
         .unwrap_or_else(|| "agent".to_owned());
     let keep = HERDR_AGENT_NAME_MAX.saturating_sub(1 + pane.0.len());
     let base = &first[..first.len().min(keep)];
-    let retry =
-        sanitize_agent_name(&format!("{base}-{}", pane.0)).unwrap_or_else(|| first.clone());
+    let retry = sanitize_agent_name(&format!("{base}-{}", pane.0)).unwrap_or_else(|| first.clone());
     [first, retry]
 }
 

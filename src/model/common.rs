@@ -56,6 +56,16 @@ pub enum Lifecycle {
     Retired,
 }
 
+impl Lifecycle {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dormant => "dormant",
+            Self::Active => "active",
+            Self::Retired => "retired",
+        }
+    }
+}
+
 /// Clone lifecycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -65,6 +75,15 @@ pub enum CloneLifecycle {
     Retired,
 }
 
+impl CloneLifecycle {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Retired => "retired",
+        }
+    }
+}
+
 /// Application lifecycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -72,6 +91,15 @@ pub enum AppLifecycle {
     #[default]
     Active,
     Retired,
+}
+
+impl AppLifecycle {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Retired => "retired",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]

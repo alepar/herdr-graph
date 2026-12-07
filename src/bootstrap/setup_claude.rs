@@ -40,8 +40,29 @@ pub enum ApprovalGate {
     RulesFile,
 }
 
+impl ApprovalGate {
+    /// Whether this gate is present in `config`.
+    pub fn is_installed(self, config: &Path, settings_file: &str) -> anyhow::Result<bool> {
+        match self {
+            ApprovalGate::SettingsAsk => {
+                let Some((_, doc)) = read_settings_doc(&config.join(settings_file))? else {
+                    return Ok(false);
+                };
+                Ok(doc["permissions"]["ask"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().filter_map(Value::as_str).any(is_apply_rule)))
+            }
+            ApprovalGate::RulesFile => Ok(std::fs::read_to_string(config.join(RULES_FILE))
+                .is_ok_and(|t| t.contains("prefix_rule(") && t.contains("\"apply\""))),
+        }
+    }
+}
+
 /// Where a harness keeps its hooks and skills.
 pub struct Target {
+    pub name: &'static str,
+    pub env_var: &'static str,
+    pub default_dir_name: &'static str,
     /// The hooks file inside the config dir.
     settings: &'static str,
     group: fn(&Path) -> Value,
@@ -49,21 +70,58 @@ pub struct Target {
     current: fn(&str) -> bool,
     /// How this harness asks before `apply`.
     pub gate: ApprovalGate,
+    trust_note: Option<fn(HookChange) -> &'static str>,
+}
+
+impl Target {
+    /// `${<env_var>:-<home>/<default_dir_name>}`.
+    pub fn resolve_dir(&self, env_override: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
+        let dir = env_override
+            .map(Path::to_path_buf)
+            .or_else(|| home.map(|h| h.join(self.default_dir_name)))?;
+        crate::herdr::isolation::tripwire(&dir, &format!("setup_claude::{}", self.name));
+        Some(dir)
+    }
+
+    /// Post-install note when the harness requires interactive trust for new or changed hooks.
+    pub fn trust_note(&self, hook: HookChange) -> Option<&'static str> {
+        self.trust_note.map(|f| f(hook))
+    }
+}
+
+fn codex_trust_note(hook: HookChange) -> &'static str {
+    match hook {
+        HookChange::Unchanged => {
+            "note: Codex runs a new or changed hook only after you trust it: start codex interactively and \
+             review it (or open /hooks)"
+        }
+        HookChange::Installed | HookChange::Updated => {
+            "note: the herdr-graph hook command changed; Codex runs it only after you re-trust it in /hooks"
+        }
+    }
 }
 
 pub const CLAUDE: Target = Target {
+    name: "claude",
+    env_var: "CLAUDE_CONFIG_DIR",
+    default_dir_name: ".claude",
     settings: "settings.json",
     group: claude_group,
     current: claude_command_current,
     gate: ApprovalGate::SettingsAsk,
+    trust_note: None,
 };
 
 /// Codex trusts a new or changed hook only after an interactive review (`/hooks`); setup never writes trust.
 pub const CODEX: Target = Target {
+    name: "codex",
+    env_var: "CODEX_HOME",
+    default_dir_name: ".codex",
     settings: "hooks.json",
     group: codex_group,
     current: codex_command_current,
     gate: ApprovalGate::RulesFile,
+    trust_note: Some(codex_trust_note),
 };
 
 /// The owned Codex rules file, relative to `$CODEX_HOME`.
@@ -113,48 +171,23 @@ fn is_apply_rule(s: &str) -> bool {
 
 /// Whether `target`'s apply approval gate is present in `config`.
 pub fn gate_installed(target: &Target, config: &Path) -> anyhow::Result<bool> {
-    match target.gate {
-        ApprovalGate::SettingsAsk => {
-            let path = config.join(target.settings);
-            let text = match std::fs::read_to_string(&path) {
-                Ok(t) => t,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-                Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-            };
-            let doc = parse_settings(&path, &text)?;
-            Ok(doc["permissions"]["ask"]
-                .as_array()
-                .is_some_and(|a| a.iter().filter_map(Value::as_str).any(is_apply_rule)))
-        }
-        ApprovalGate::RulesFile => Ok(std::fs::read_to_string(config.join(RULES_FILE))
-            .is_ok_and(|t| t.contains("prefix_rule(") && t.contains("\"apply\""))),
-    }
+    target.gate.is_installed(config, target.settings)
 }
 
 /// Whether `config` holds `target`'s owned SessionStart hook. A missing settings file means no.
 pub fn owned_hook_installed(target: &Target, config: &Path) -> anyhow::Result<bool> {
-    let path = config.join(target.settings);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    let Some((_, doc)) = read_settings_doc(&config.join(target.settings))? else {
+        return Ok(false);
     };
-    let doc = parse_settings(&path, &text)?;
-    Ok(doc["hooks"]["SessionStart"]
-        .as_array()
-        .is_some_and(|a| a.iter().any(is_owned)))
+    Ok(has_owned_hook(&doc))
 }
 
 /// Whether `target`'s owned hook commands in `config` all have the current shape. `None` when there is no
 /// owned hook (or no settings file). A hook installed before `--stdin-payload` is not current.
 pub fn owned_hook_current(target: &Target, config: &Path) -> anyhow::Result<Option<bool>> {
-    let path = config.join(target.settings);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    let Some((_, doc)) = read_settings_doc(&config.join(target.settings))? else {
+        return Ok(None);
     };
-    let doc = parse_settings(&path, &text)?;
     let commands: Vec<&str> = doc["hooks"]["SessionStart"]
         .as_array()
         .into_iter()
@@ -176,24 +209,6 @@ fn claude_command_current(c: &str) -> bool {
 
 fn codex_command_current(c: &str) -> bool {
     c.contains(" seat --hook-prompt --codex --stdin-payload ")
-}
-
-/// `${CLAUDE_CONFIG_DIR:-<home>/.claude}`.
-pub fn config_dir(claude_config_dir: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
-    let dir = claude_config_dir
-        .map(Path::to_path_buf)
-        .or_else(|| home.map(|h| h.join(".claude")))?;
-    crate::herdr::isolation::tripwire(&dir, "setup_claude::config_dir");
-    Some(dir)
-}
-
-/// `${CODEX_HOME:-<home>/.codex}`.
-pub fn codex_dir(codex_home: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
-    let dir = codex_home
-        .map(Path::to_path_buf)
-        .or_else(|| home.map(|h| h.join(".codex")))?;
-    crate::herdr::isolation::tripwire(&dir, "setup_claude::codex_dir");
-    Some(dir)
 }
 
 fn sh_quote(s: &str) -> String {
@@ -271,14 +286,18 @@ pub struct UninstallReport {
 }
 
 fn sha(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    use std::fmt::Write;
+    let hash = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in hash {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 /// What the installer recorded, so uninstall can restore exactly.
-#[derive(Debug, Default, Clone, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 struct Manifest {
     /// `settings.json` text before the first install; None when the installer created the file.
     original: Option<String>,
@@ -302,38 +321,11 @@ struct Manifest {
 
 impl Manifest {
     fn read(path: &Path) -> Option<Self> {
-        let v: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-        Some(Self {
-            original: v["original"].as_str().map(str::to_owned),
-            installed_sha: v["installed_sha"].as_str()?.to_owned(),
-            restorable: v["restorable"].as_bool().unwrap_or(false),
-            created_skills_root: v["created_skills_root"].as_bool().unwrap_or(false),
-            gate_entries: v["gate_entries"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default(),
-            gate_file: v["gate_file"].as_bool().unwrap_or(false),
-            rules_sha: v["rules_sha"].as_str().map(str::to_owned),
-            created_rules_dir: v["created_rules_dir"].as_bool().unwrap_or(false),
-            hook_preexisting: v["hook_preexisting"].as_bool().unwrap_or(false),
-        })
+        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
     }
 
     fn write(&self, path: &Path) -> anyhow::Result<()> {
-        let v = json!({
-            "original": self.original, "installed_sha": self.installed_sha,
-            "restorable": self.restorable, "created_skills_root": self.created_skills_root,
-            "gate_entries": self.gate_entries, "gate_file": self.gate_file,
-            "rules_sha": self.rules_sha,
-            "created_rules_dir": self.created_rules_dir,
-            "hook_preexisting": self.hook_preexisting,
-        });
-        std::fs::write(path, serde_json::to_string_pretty(&v)? + "\n")
+        std::fs::write(path, serde_json::to_string_pretty(self)? + "\n")
             .with_context(|| format!("writing {}", path.display()))
     }
 }
@@ -351,20 +343,41 @@ fn parse_settings(path: &Path, text: &str) -> anyhow::Result<Value> {
     Ok(doc)
 }
 
-/// The `hooks.SessionStart` array, created when absent. Errors when present with another type.
-fn session_start_mut<'a>(doc: &'a mut Value, path: &Path) -> anyhow::Result<&'a mut Vec<Value>> {
+fn read_settings_doc(path: &Path) -> anyhow::Result<Option<(String, Value)>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let doc = parse_settings(path, &text)?;
+    Ok(Some((text, doc)))
+}
+
+fn has_owned_hook(doc: &Value) -> bool {
+    doc["hooks"]["SessionStart"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(is_owned))
+}
+
+/// The `<parent>.<key>` array, created when absent. Errors when present with another type.
+fn ensure_nested_array<'a>(
+    doc: &'a mut Value,
+    path: &Path,
+    parent: &str,
+    key: &str,
+) -> anyhow::Result<&'a mut Vec<Value>> {
     let obj = doc.as_object_mut().expect("checked to be an object");
-    let hooks = obj.entry("hooks").or_insert_with(|| json!({}));
-    let hooks = hooks.as_object_mut().with_context(|| {
+    let section = obj.entry(parent).or_insert_with(|| json!({}));
+    let section = section.as_object_mut().with_context(|| {
         format!(
-            "`hooks` in {} is not an object; not modified",
+            "`{parent}` in {} is not an object; not modified",
             path.display()
         )
     })?;
-    let arr = hooks.entry("SessionStart").or_insert_with(|| json!([]));
+    let arr = section.entry(key).or_insert_with(|| json!([]));
     arr.as_array_mut().with_context(|| {
         format!(
-            "`hooks.SessionStart` in {} is not an array; not modified",
+            "`{parent}.{key}` in {} is not an array; not modified",
             path.display()
         )
     })
@@ -380,17 +393,12 @@ pub fn install_for(target: &Target, config: &Path, binary: &Path) -> anyhow::Res
     std::fs::create_dir_all(config).with_context(|| format!("creating {}", config.display()))?;
     let settings = config.join(target.settings);
     let manifest_path = config.join(MANIFEST);
-    let before = match std::fs::read_to_string(&settings) {
-        Ok(t) => Some(t),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e).with_context(|| format!("reading {}", settings.display())),
-    };
-    let mut doc = match &before {
-        Some(t) => parse_settings(&settings, t)?,
-        None => json!({}),
+    let (before, mut doc) = match read_settings_doc(&settings)? {
+        Some((t, d)) => (Some(t), d),
+        None => (None, json!({})),
     };
     let desired = (target.group)(binary);
-    let arr = session_start_mut(&mut doc, &settings)?;
+    let arr = ensure_nested_array(&mut doc, &settings, "hooks", "SessionStart")?;
     let owned_at: Vec<usize> = arr
         .iter()
         .enumerate()
@@ -423,21 +431,7 @@ pub fn install_for(target: &Target, config: &Path, binary: &Path) -> anyhow::Res
     let mut rules_write: Option<String> = None;
     let gate = match target.gate {
         ApprovalGate::SettingsAsk => {
-            let obj = doc.as_object_mut().expect("checked to be an object");
-            let permissions = obj.entry("permissions").or_insert_with(|| json!({}));
-            let permissions = permissions.as_object_mut().with_context(|| {
-                format!(
-                    "`permissions` in {} is not an object; not modified",
-                    settings.display()
-                )
-            })?;
-            let ask = permissions.entry("ask").or_insert_with(|| json!([]));
-            let ask = ask.as_array_mut().with_context(|| {
-                format!(
-                    "`permissions.ask` in {} is not an array; not modified",
-                    settings.display()
-                )
-            })?;
+            let ask = ensure_nested_array(&mut doc, &settings, "permissions", "ask")?;
             for entry in ask_entries(binary) {
                 if !ask.iter().any(|v| v.as_str() == Some(entry.as_str())) {
                     ask.push(json!(entry));
@@ -502,9 +496,6 @@ pub fn install_for(target: &Target, config: &Path, binary: &Path) -> anyhow::Res
         std::fs::write(&settings, &text)
             .with_context(|| format!("writing {}", settings.display()))?;
         m.installed_sha = sha(text.as_bytes());
-        if first_install && !skills_root_existed {
-            m.created_skills_root = true;
-        }
     } else if first_install {
         // Hook group found without a manifest (installed by hand or the manifest was lost): record what we can.
         let text = before.unwrap_or_default();
@@ -535,6 +526,9 @@ pub fn install_for(target: &Target, config: &Path, binary: &Path) -> anyhow::Res
         m.rules_sha = Some(sha(text.as_bytes()));
     }
     let skills_written = write_skills(config)?;
+    if first_install && !skills_root_existed && !skills_written.is_empty() {
+        m.created_skills_root = true;
+    }
     if first_install || old_manifest.as_ref() != Some(&m) {
         m.write(&manifest_path)?;
     }
@@ -576,6 +570,7 @@ pub fn uninstall_for(target: &Target, config: &Path) -> anyhow::Result<Uninstall
     let manifest = Manifest::read(&manifest_path);
     let current = std::fs::read_to_string(&settings).ok();
     let mut hook_removed = false;
+    let mut hook_kept = false;
     let mut gate_removed = false;
     let mut gate_kept = false;
     let hook_preexisting = manifest.as_ref().is_some_and(|m| m.hook_preexisting);
@@ -591,15 +586,13 @@ pub fn uninstall_for(target: &Target, config: &Path) -> anyhow::Result<Uninstall
                 None => std::fs::remove_file(&settings)?,
             }
             hook_removed = !hook_preexisting;
-            gate_removed = manifest
-                .as_ref()
-                .is_some_and(|m| !m.gate_entries.is_empty());
+            hook_kept = hook_preexisting;
+            gate_removed = !m.gate_entries.is_empty();
         } else {
             let mut doc = parse_settings(&settings, text)?;
-            let had_owned = !hook_preexisting
-                && doc["hooks"]["SessionStart"]
-                    .as_array()
-                    .is_some_and(|a| a.iter().any(is_owned));
+            let doc_has_owned = has_owned_hook(&doc);
+            hook_kept = hook_preexisting && doc_has_owned;
+            let had_owned = !hook_preexisting && doc_has_owned;
             let recorded: &[String] = manifest.as_ref().map_or(&[], |m| &m.gate_entries);
             if had_owned || !recorded.is_empty() {
                 let obj = doc.as_object_mut().expect("checked to be an object");
@@ -690,15 +683,6 @@ pub fn uninstall_for(target: &Target, config: &Path) -> anyhow::Result<Uninstall
     if manifest.is_some() {
         std::fs::remove_file(&manifest_path)?;
     }
-    let hook_kept = hook_preexisting
-        && current
-            .as_deref()
-            .and_then(|t| serde_json::from_str::<Value>(t).ok())
-            .is_some_and(|d| {
-                d["hooks"]["SessionStart"]
-                    .as_array()
-                    .is_some_and(|a| a.iter().any(is_owned))
-            });
     Ok(UninstallReport {
         hook_removed,
         hook_kept,

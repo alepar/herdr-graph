@@ -118,7 +118,8 @@ fn seat_effects(f: &SeatFacts) -> Vec<PlanEffect> {
     effects
 }
 
-const CLEARS_NODE_MANAGER: &str = "this is the node manager and the graph's only live seat: the node manager becomes unassigned";
+const CLEARS_NODE_MANAGER: &str =
+    "this is the node manager and the graph's only live seat: the node manager becomes unassigned";
 
 fn seat_warnings() -> Vec<String> {
     vec![
@@ -845,7 +846,11 @@ mod tests {
         let (fx, _) = adopted_ts(true);
         let adopt = adopt_seat(&fx);
         let sp = plan(&fx, &format!("undo {adopt}")).unwrap();
-        assert!(kinds_of(&sp).contains(&"seat.release"), "{:?}", kinds_of(&sp));
+        assert!(
+            kinds_of(&sp).contains(&"seat.release"),
+            "{:?}",
+            kinds_of(&sp)
+        );
         assert!(nm_effect(&sp).detail["to"].is_null());
         committed(&apply(&fx, &sp, &[]));
         assert_eq!(node_manager(&fx), None);
@@ -958,11 +963,8 @@ mod tests {
     }
 
     fn listed(fx: &Fx) -> Vec<crate::undo::candidates::Candidate> {
-        crate::undo::candidates::list_candidates(
-            &view(fx),
-            crate::undo::candidates::DEFAULT_LIMIT,
-        )
-        .unwrap()
+        crate::undo::candidates::list_candidates(&view(fx), crate::undo::candidates::DEFAULT_LIMIT)
+            .unwrap()
     }
 
     #[test]

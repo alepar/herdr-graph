@@ -4,7 +4,7 @@
 use super::grammar::{self, Scope, flag, positional};
 use super::kind::{KindRegistry, OrgKind, PlanBody, PlanCx, PlanError};
 use super::types::{Plan, PlanEffect, Reserved};
-use crate::bootstrap::instructions::{PatchedTree, cap_warning};
+use crate::bootstrap::instructions::cap_warning;
 use crate::daemon::registry::CallerInfo;
 use crate::model::change::{ReliedOn, RequestKind, Version};
 use crate::model::clone::CloneRecord;
@@ -19,6 +19,7 @@ use crate::store::instruction_source::check_content;
 use crate::store::layout;
 use crate::store::record::{read_toml, to_toml_bytes};
 use crate::store::slug::unique_slug;
+use crate::store::tree::PatchedTree;
 use crate::store::tree::TreeRead;
 use crate::writer::{Applied, MutationCx, MutationError, Reject};
 use serde::de::DeserializeOwned;

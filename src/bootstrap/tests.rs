@@ -1175,7 +1175,10 @@ fn setup_claude_installs_hook_and_skills_in_temp_config_dir() {
     let config = dir.path().join("claude");
     let report = setup_claude::install(&config, Path::new(BIN)).unwrap();
     assert_eq!(report.hook, HookChange::Installed);
-    assert_eq!(report.skills_written, ["seat", "graph", "adopt", "template-capture"]);
+    assert_eq!(
+        report.skills_written,
+        ["seat", "graph", "adopt", "template-capture"]
+    );
 
     let settings: serde_json::Value =
         serde_json::from_slice(&std::fs::read(config.join("settings.json")).unwrap()).unwrap();
@@ -1213,8 +1216,14 @@ fn setup_claude_installs_hook_and_skills_in_temp_config_dir() {
     assert_eq!(adopt, include_str!("../../skills/adopt/SKILL.md"));
     assert!(adopt.starts_with("---\nname: adopt\n"), "{adopt}");
     let capture = std::fs::read_to_string(config.join("skills/template-capture/SKILL.md")).unwrap();
-    assert_eq!(capture, include_str!("../../skills/template-capture/SKILL.md"));
-    assert!(capture.starts_with("---\nname: template-capture\n"), "{capture}");
+    assert_eq!(
+        capture,
+        include_str!("../../skills/template-capture/SKILL.md")
+    );
+    assert!(
+        capture.starts_with("---\nname: template-capture\n"),
+        "{capture}"
+    );
     assert!(seat.starts_with("---\nname: seat\n"), "{seat}");
     assert!(graph.starts_with("---\nname: graph\n"), "{graph}");
     for needle in [
@@ -1247,7 +1256,10 @@ fn setup_codex_installs_hook_in_hooks_json_and_uninstalls_exactly() {
 
     let report = setup_claude::install_for(&setup_claude::CODEX, &config, Path::new(BIN)).unwrap();
     assert_eq!(report.hook, HookChange::Installed);
-    assert_eq!(report.skills_written, ["seat", "graph", "adopt", "template-capture"]);
+    assert_eq!(
+        report.skills_written,
+        ["seat", "graph", "adopt", "template-capture"]
+    );
     assert!(!config.join("settings.json").exists());
     let hooks: serde_json::Value =
         serde_json::from_slice(&std::fs::read(config.join("hooks.json")).unwrap()).unwrap();
@@ -1501,7 +1513,10 @@ fn setup_claude_uninstall_restores_settings() {
     );
     let report = setup_claude::uninstall(&config).unwrap();
     assert!(report.hook_removed);
-    assert_eq!(report.skills_removed, ["seat", "graph", "adopt", "template-capture"]);
+    assert_eq!(
+        report.skills_removed,
+        ["seat", "graph", "adopt", "template-capture"]
+    );
     assert_eq!(
         std::fs::read_to_string(config.join("settings.json")).unwrap(),
         original,
@@ -2034,6 +2049,36 @@ fn hook_prompt_only_when_graph_env_or_bound_pane() {
         "an unbound pane"
     );
     assert!(!wants_seat_prompt(None, Some(&tree), None), "no pane id");
+}
+
+#[test]
+fn setup_codex_preexisting_hook_records_created_skills_root() {
+    let owned = {
+        let scratch = tempfile::tempdir().unwrap();
+        setup_claude::install_for(&setup_claude::CODEX, scratch.path(), Path::new(BIN)).unwrap();
+        owned_groups(&read_json(&scratch.path().join("hooks.json")))
+            .pop()
+            .unwrap()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("codex");
+    std::fs::create_dir_all(&config).unwrap();
+    let doc = serde_json::json!({"hooks": {"SessionStart": [owned]}});
+    std::fs::write(
+        config.join("hooks.json"),
+        serde_json::to_string_pretty(&doc).unwrap() + "\n",
+    )
+    .unwrap();
+
+    // Preexisting owned hook means settings_changed == false on first install, yet skills/ is created.
+    let report = setup_claude::install_for(&setup_claude::CODEX, &config, Path::new(BIN)).unwrap();
+    assert_eq!(report.hook, HookChange::Unchanged);
+    assert!(!report.skills_written.is_empty());
+    let manifest = read_json(&config.join("herdr-graph-setup.json"));
+    assert_eq!(manifest["created_skills_root"], true);
+
+    setup_claude::uninstall_for(&setup_claude::CODEX, &config).unwrap();
+    assert!(!config.join("skills").exists());
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3608,6 +3653,12 @@ mod instructions {
         patched.delete(RepoPath::new("rules/a.md").unwrap());
         assert!(!names(&patched).contains(&"a.md".to_owned()));
         assert!(names(&base).contains(&"a.md".to_owned()));
+
+        // Deleting every file in a subdirectory hides the empty directory from list_dir.
+        patched.put(RepoPath::new("rules/sub/only.md").unwrap(), b"x".to_vec());
+        assert!(names(&patched).contains(&"sub".to_owned()));
+        patched.delete(RepoPath::new("rules/sub/only.md").unwrap());
+        assert!(!names(&patched).contains(&"sub".to_owned()));
     }
 }
 

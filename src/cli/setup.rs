@@ -31,39 +31,18 @@ pub enum SetupTarget {
 }
 
 pub fn run(cmd: Commands) -> anyhow::Result<ExitCode> {
-    match cmd {
+    let (target, uninstall) = match cmd {
         Commands::Setup {
             target: SetupTarget::Claude { uninstall },
-        } => {
-            let config = setup_claude::config_dir(
-                env_path("CLAUDE_CONFIG_DIR").as_deref(),
-                home().as_deref(),
-            )
-            .ok_or_else(|| anyhow::anyhow!("neither CLAUDE_CONFIG_DIR nor HOME is set"))?;
-            setup(&setup_claude::CLAUDE, "claude", &config, uninstall)
-        }
+        } => (&setup_claude::CLAUDE, uninstall),
         Commands::Setup {
             target: SetupTarget::Codex { uninstall },
-        } => {
-            let config =
-                setup_claude::codex_dir(env_path("CODEX_HOME").as_deref(), home().as_deref())
-                    .ok_or_else(|| anyhow::anyhow!("neither CODEX_HOME nor HOME is set"))?;
-            setup(&setup_claude::CODEX, "codex", &config, uninstall)
-        }
-    }
-}
-
-/// Codex runs a new or changed hook only after the user trusts it; setup never writes trust.
-fn codex_trust_note(hook: HookChange) -> &'static str {
-    match hook {
-        HookChange::Unchanged => {
-            "note: Codex runs a new or changed hook only after you trust it: start codex interactively and \
-             review it (or open /hooks)"
-        }
-        HookChange::Installed | HookChange::Updated => {
-            "note: the herdr-graph hook command changed; Codex runs it only after you re-trust it in /hooks"
-        }
-    }
+        } => (&setup_claude::CODEX, uninstall),
+    };
+    let config = target
+        .resolve_dir(env_path(target.env_var).as_deref(), home().as_deref())
+        .ok_or_else(|| anyhow::anyhow!("neither {} nor HOME is set", target.env_var))?;
+    setup(target, &config, uninstall)
 }
 
 fn env_path(name: &str) -> Option<PathBuf> {
@@ -76,7 +55,8 @@ fn home() -> Option<PathBuf> {
     env_path("HOME")
 }
 
-fn setup(target: &Target, name: &str, config: &Path, uninstall: bool) -> anyhow::Result<ExitCode> {
+fn setup(target: &Target, config: &Path, uninstall: bool) -> anyhow::Result<ExitCode> {
+    let name = target.name;
     if uninstall {
         let r = setup_claude::uninstall_for(target, config)?;
         println!("{name} config: {}", config.display());
@@ -131,8 +111,8 @@ fn setup(target: &Target, name: &str, config: &Path, uninstall: bool) -> anyhow:
     } else {
         println!("skills installed: {}", r.skills_written.join(", "));
     }
-    if name == "codex" {
-        println!("{}", codex_trust_note(r.hook));
+    if let Some(note) = target.trust_note(r.hook) {
+        println!("{note}");
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -144,18 +124,21 @@ mod tests {
     #[test]
     fn codex_trust_note_installed_and_updated_say_re_trust() {
         for change in [HookChange::Installed, HookChange::Updated] {
-            let note = codex_trust_note(change);
+            let note = setup_claude::CODEX.trust_note(change).unwrap();
             assert!(
                 note.contains("changed") && note.contains("re-trust"),
                 "{note}"
             );
             assert!(!note.contains("start codex interactively"), "{note}");
         }
+        assert_eq!(setup_claude::CLAUDE.trust_note(HookChange::Installed), None);
     }
 
     #[test]
     fn codex_trust_note_unchanged_says_start_codex() {
-        let note = codex_trust_note(HookChange::Unchanged);
+        let note = setup_claude::CODEX
+            .trust_note(HookChange::Unchanged)
+            .unwrap();
         assert!(note.contains("start codex interactively"), "{note}");
         assert!(!note.contains("re-trust"), "{note}");
     }

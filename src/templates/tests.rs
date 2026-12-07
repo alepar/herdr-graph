@@ -1,6 +1,6 @@
 use super::document::{DocumentMember, TemplateDocument};
 use super::kinds::register_kinds;
-use super::structure::{SeatSource, effective_structure, read_seat_rec};
+use super::structure::{SeatSource, effective_structure, read_record_by_id};
 use super::withdrawal::withdraw_plan;
 use crate::daemon::registry::CallerInfo;
 use crate::journal::{Journal, OpRow};
@@ -48,8 +48,8 @@ impl Mutation for Patch {
         let a = &cx.request.args;
         let seat = SeatId::parse(a["seat"].as_str().unwrap())
             .map_err(|e| MutationError::Bug(e.to_string()))?;
-        let (loc, mut rec) =
-            read_seat_rec(&cx.tree, &seat)?.ok_or_else(|| MutationError::Bug("no seat".into()))?;
+        let (loc, mut rec) = read_record_by_id::<SeatRecord>(&cx.tree, &seat.to_any())?
+            .ok_or_else(|| MutationError::Bug("no seat".into()))?;
         if let Some(v) = a.get("overrides") {
             rec.overrides = serde_json::from_value(v.clone()).unwrap();
         }
@@ -246,7 +246,7 @@ fn app(fx: &Fx, name: &str) -> ApplicationRecord {
 }
 
 fn seat_by_id(fx: &Fx, id: &SeatId) -> SeatRecord {
-    read_seat_rec(&view(fx), id)
+    read_record_by_id::<SeatRecord>(&view(fx), &id.to_any())
         .unwrap()
         .unwrap_or_else(|| panic!("no seat {id}"))
         .1
@@ -3129,4 +3129,72 @@ fn seat_by_id_named(fx: &Fx, name: &str) -> SeatId {
         .unwrap_or_else(|| panic!("no seat {name}"))
         .1
         .id
+}
+
+#[test]
+fn missing_reserved_member_slot_is_bug_not_reminted() {
+    let fx = fx();
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("t.toml");
+    std::fs::write(
+        &p,
+        "name = 't'\n[[members]]\nname = 'a'\nstartup = 'deferred'\n",
+    )
+    .unwrap();
+    let req_of = |sp: &StoredPlan| ChangeRequest {
+        kind: sp.plan.request.kind,
+        args: sp.plan.request.args.clone(),
+        relied_on: sp.plan.relied_on.clone(),
+        requester: Requester::default(),
+        supersedes: None,
+        confirmed: None,
+    };
+    let mut sp = plan(&fx, &format!("template create t --from {}", p.display()));
+    assert!(sp.plan.reserved.0.remove("member:a").is_some());
+    let req1 = req_of(&sp);
+    let mut cx = MutationCx {
+        tree: crate::store::tree::Overlay::new(&*fx.store, fx.store.head().unwrap()),
+        op: crate::model::OpId::new(),
+        now: t0(),
+        request: &req1,
+    };
+    let err = fx
+        .deps
+        .kinds
+        .get(RequestKind::TemplateCreate)
+        .unwrap()
+        .mutate(&mut cx, &sp.plan.request.args, &sp.plan)
+        .unwrap_err();
+    assert!(
+        matches!(err, MutationError::Bug(ref m) if m.contains("plan reserved no id for slot member:a")),
+        "{err:?}"
+    );
+
+    // Create `t` cleanly, then verify TemplateEdit also returns MutationError::Bug when a new member slot is missing.
+    commit(&fx, &format!("template create t --from {}", p.display()));
+    std::fs::write(
+        &p,
+        "name = 't'\n[[members]]\nname = 'a'\nstartup = 'deferred'\n[[members]]\nname = 'b'\nstartup = 'deferred'\n",
+    )
+    .unwrap();
+    let mut sp2 = plan(&fx, &format!("template edit t --from {}", p.display()));
+    assert!(sp2.plan.reserved.0.remove("member:b").is_some());
+    let req2 = req_of(&sp2);
+    let mut cx2 = MutationCx {
+        tree: crate::store::tree::Overlay::new(&*fx.store, fx.store.head().unwrap()),
+        op: crate::model::OpId::new(),
+        now: t0(),
+        request: &req2,
+    };
+    let err2 = fx
+        .deps
+        .kinds
+        .get(RequestKind::TemplateEdit)
+        .unwrap()
+        .mutate(&mut cx2, &sp2.plan.request.args, &sp2.plan)
+        .unwrap_err();
+    assert!(
+        matches!(err2, MutationError::Bug(ref m) if m.contains("plan reserved no id for slot member:b")),
+        "{err2:?}"
+    );
 }

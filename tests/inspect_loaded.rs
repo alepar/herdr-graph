@@ -579,7 +579,11 @@ fn installed_hook_with_held_open_stdin_is_bounded_like_the_base_hook() {
     let g = Graph::new();
     let (installed, timeout) = installed_claude_hook(&g);
     assert_eq!(timeout, 10, "the base hook budget");
-    assert_ne!(installed, old_claude_command(), "setup installs the new command");
+    assert_ne!(
+        installed,
+        old_claude_command(),
+        "setup installs the new command"
+    );
     for (label, command) in [("installed", installed), ("base", old_claude_command())] {
         let mut c = g.cmd("sh", &["-c", &command]);
         c.stdin(Stdio::piped())

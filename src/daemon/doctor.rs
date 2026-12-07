@@ -566,8 +566,9 @@ fn attention_effects_check(
 
 pub fn doctor(env: &Env) -> DoctorReport {
     let mut checks = Vec::new();
-    let claude = setup_claude::config_dir(env.claude_config_dir.as_deref(), env.home.as_deref());
-    let codex = setup_claude::codex_dir(env.codex_home.as_deref(), env.home.as_deref());
+    let claude =
+        setup_claude::CLAUDE.resolve_dir(env.claude_config_dir.as_deref(), env.home.as_deref());
+    let codex = setup_claude::CODEX.resolve_dir(env.codex_home.as_deref(), env.home.as_deref());
     checks.extend(harness_gate_checks(claude.as_deref(), codex.as_deref()));
     checks.extend(harness_hook_checks(claude.as_deref(), codex.as_deref()));
     let Some((root, source)) = crate::config::locate_instance(env, &plugin_config_dir_via_herdr)

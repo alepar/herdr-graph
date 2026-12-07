@@ -21,7 +21,6 @@ pub mod sessions;
 pub mod setup;
 pub mod show;
 pub mod status;
-pub mod template;
 pub mod undo;
 pub mod who;
 

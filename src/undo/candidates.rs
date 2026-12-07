@@ -188,9 +188,7 @@ pub fn list_candidates(tree: &dyn TreeRead, limit: usize) -> Result<Vec<Candidat
     let mut acts: Vec<ActionRecord> = all
         .into_iter()
         .filter(|a| is_undoable(a.kind))
-        .filter(|a| {
-            a.kind != ActionKind::Adopt || a.undone_by.is_empty() || undone.contains(&a.id)
-        })
+        .filter(|a| a.kind != ActionKind::Adopt || a.undone_by.is_empty() || undone.contains(&a.id))
         .collect();
     acts.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| b.id.cmp(&a.id)));
     acts.truncate(limit);

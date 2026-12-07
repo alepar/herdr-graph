@@ -8,7 +8,7 @@ use crate::bootstrap::instructions::{
     HOOK_RENDER_CAP, HookFit, RenderedInstructions, fit_hook, render_instructions,
 };
 use crate::bootstrap::resolve::{Resolution, resolve_caller};
-use crate::bootstrap::{render_seat, wants_seat_prompt};
+use crate::bootstrap::{render_seat, wants_seat_prompt_for};
 use crate::cli::daemon_error::{Outcome, classify};
 use crate::config::{Env, plugin_config_dir_via_herdr};
 use crate::daemon::client::{CallMode, ClientError, call_daemon};
@@ -152,22 +152,27 @@ pub fn hook_render(
     caller: &CallerInfo,
     graph_env: Option<&str>,
 ) -> Option<(String, Option<HookInjection>)> {
-    if let Some((tree, at)) = tree
-        && let Resolution::Bound { seat, clone, .. } = resolve_caller(tree, caller, None)
-        && let Ok(rendered) = render_instructions(tree, at, &seat)
-    {
-        let fit = fit_hook(&rendered, HOOK_RENDER_CAP);
-        return Some((
-            fit.text.clone(),
-            Some(HookInjection {
-                clone,
-                rendered,
-                fit,
-            }),
-        ));
-    }
-    wants_seat_prompt(graph_env, tree.map(|(t, _)| t), caller.pane_id.as_deref())
-        .then(|| (HOOK_PROMPT.to_owned(), None))
+    let res = match tree {
+        Some((tree, at)) => {
+            let res = resolve_caller(tree, caller, None);
+            if let Resolution::Bound { seat, clone, .. } = &res
+                && let Ok(rendered) = render_instructions(tree, at, seat)
+            {
+                let fit = fit_hook(&rendered, HOOK_RENDER_CAP);
+                return Some((
+                    fit.text.clone(),
+                    Some(HookInjection {
+                        clone: clone.clone(),
+                        rendered,
+                        fit,
+                    }),
+                ));
+            }
+            Some(res)
+        }
+        None => None,
+    };
+    wants_seat_prompt_for(graph_env, res.as_ref()).then(|| (HOOK_PROMPT.to_owned(), None))
 }
 
 /// What the hook prints; see [`hook_render`].

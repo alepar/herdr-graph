@@ -5,10 +5,10 @@ use crate::model::common::{Availability, Lifecycle, Runtime};
 use crate::model::effective::{EffectiveSeatConfig, resolve_in, resolve_member_in};
 use crate::model::seat::{SeatRecord, TemplateRef};
 use crate::model::template::{Startup, TemplateMember, TemplateRecord};
-use crate::model::{AppId, MemberId, SCHEMA_VERSION, SeatId, TeamspaceId, TemplateId};
+use crate::model::{AnyId, AppId, MemberId, SCHEMA_VERSION, SeatId, TeamspaceId, TemplateId};
 use crate::ports::store::{ObjectLocation, StoreError};
 use crate::store::layout;
-use crate::store::record::read_toml;
+use crate::store::record::{Record, read_toml};
 use crate::store::tree::TreeRead;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,24 +46,14 @@ impl EffectiveStructure {
     }
 }
 
-pub(crate) fn read_seat_rec(
+pub(crate) fn read_record_by_id<R: Record>(
     tree: &dyn TreeRead,
-    id: &SeatId,
-) -> Result<Option<(ObjectLocation, SeatRecord)>, StoreError> {
-    let Some(loc) = layout::locate(tree, &id.to_any())? else {
+    id: &AnyId,
+) -> Result<Option<(ObjectLocation, R)>, StoreError> {
+    let Some(loc) = layout::locate(tree, id)? else {
         return Ok(None);
     };
-    Ok(read_toml::<SeatRecord>(tree, &loc.record_path)?.map(|r| (loc, r)))
-}
-
-pub(crate) fn read_template(
-    tree: &dyn TreeRead,
-    id: &TemplateId,
-) -> Result<Option<(ObjectLocation, TemplateRecord)>, StoreError> {
-    let Some(loc) = layout::locate(tree, &id.to_any())? else {
-        return Ok(None);
-    };
-    Ok(read_toml::<TemplateRecord>(tree, &loc.record_path)?.map(|r| (loc, r)))
+    Ok(read_toml::<R>(tree, &loc.record_path)?.map(|r| (loc, r)))
 }
 
 /// The seat record a template member's seat starts as (also the stand-in used to resolve its config).
@@ -113,13 +103,16 @@ pub fn effective_structure(
     tree: &dyn TreeRead,
     app: &ApplicationRecord,
 ) -> Result<EffectiveStructure, StoreError> {
-    let (_, tpl) = read_template(tree, &app.template)?.ok_or_else(|| StoreError::Corrupt {
-        path: layout::application_record(&app.id).as_str().into(),
-        reason: format!(
-            "application {} names missing template {}",
-            app.id, app.template
-        ),
-    })?;
+    let (_, tpl) =
+        read_record_by_id::<TemplateRecord>(tree, &app.template.to_any())?.ok_or_else(|| {
+            StoreError::Corrupt {
+                path: layout::application_record(&app.id).as_str().into(),
+                reason: format!(
+                    "application {} names missing template {}",
+                    app.id, app.template
+                ),
+            }
+        })?;
     effective_structure_with(tree, &tpl, app)
 }
 
@@ -139,7 +132,8 @@ pub fn effective_structure_with(
         }
         match app.member_map.get(&m.id) {
             Some(seat_id) => {
-                let Some((_, seat)) = read_seat_rec(tree, seat_id)? else {
+                let Some((_, seat)) = read_record_by_id::<SeatRecord>(tree, &seat_id.to_any())?
+                else {
                     continue;
                 };
                 if seat.lifecycle == Lifecycle::Retired {
@@ -180,7 +174,7 @@ pub fn effective_structure_with(
         }
     }
     for id in &app.additions {
-        let Some((_, seat)) = read_seat_rec(tree, id)? else {
+        let Some((_, seat)) = read_record_by_id::<SeatRecord>(tree, &id.to_any())? else {
             continue;
         };
         if seat.lifecycle == Lifecycle::Retired {

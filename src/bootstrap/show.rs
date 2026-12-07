@@ -1,14 +1,13 @@
 //! `show`, `list`, `path`: direct reads of the committed graph, no daemon needed (spec §9).
 //! Paths printed are absolute working-tree paths of the committed revision's locations.
-use crate::cli::template::render_template;
 use crate::model::template::TemplateRecord;
 use crate::model::{AnyId, IdKind, SeatId};
 use crate::plan::grammar;
 use crate::ports::store::{EntryKind, ObjectLocation, RepoPath, StoreError};
 use crate::store::layout;
-use crate::store::record::read_toml;
+use crate::store::record::parse_toml;
 use crate::store::tree::TreeRead;
-use serde::Serialize;
+use crate::templates::document::render_template;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, thiserror::Error)]
@@ -43,13 +42,6 @@ impl Row {
 
 pub const KINDS: &[&str] = &["teamspaces", "seats", "clones", "applications", "templates"];
 
-fn lc<T: Serialize>(v: &T) -> String {
-    serde_json::to_value(v)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_owned))
-        .unwrap_or_else(|| "-".into())
-}
-
 /// The path of the object's folder for folder objects, of its record file otherwise.
 fn object_path(root: &Path, loc: &ObjectLocation) -> PathBuf {
     let folder_object = matches!(
@@ -65,58 +57,64 @@ fn object_path(root: &Path, loc: &ObjectLocation) -> PathBuf {
 
 /// Rows of the listed kinds (`None` = teamspaces and seats), each kind in tree order.
 pub fn list(tree: &dyn TreeRead, root: &Path, kind: Option<&str>) -> Result<Vec<Row>, ShowError> {
-    let kinds: Vec<&str> = match kind {
-        None => vec!["teamspaces", "seats"],
-        Some(k) if KINDS.contains(&k) => vec![k],
+    let mut rows = Vec::new();
+    match kind {
+        None => {
+            let teamspaces = layout::list_teamspaces(tree)?;
+            let mut seats = Vec::new();
+            for (loc, r) in teamspaces {
+                rows.push(row(root, &loc, &r.name, r.lifecycle.as_str()));
+                seats.extend(layout::list_seats(tree, &loc.folder)?);
+            }
+            seats.sort_by(|a, b| a.0.record_path.cmp(&b.0.record_path));
+            for (loc, r) in seats {
+                rows.push(row(root, &loc, &r.name, r.lifecycle.as_str()));
+            }
+        }
+        Some("teamspaces") => {
+            for (loc, r) in layout::list_teamspaces(tree)? {
+                rows.push(row(root, &loc, &r.name, r.lifecycle.as_str()));
+            }
+        }
+        Some("seats") => {
+            for (loc, r) in layout::all_seats(tree)? {
+                rows.push(row(root, &loc, &r.name, r.lifecycle.as_str()));
+            }
+        }
+        Some("clones") => {
+            // Purge tombstones are inert records, not clones (§13).
+            for (loc, r) in layout::all_clones(tree)?
+                .into_iter()
+                .filter(|(_, r)| !r.is_tombstone())
+            {
+                rows.push(row(root, &loc, &r.name, r.lifecycle.as_str()));
+            }
+        }
+        Some("applications") => {
+            for (loc, r) in layout::list_applications(tree)? {
+                rows.push(row(root, &loc, &r.name, r.lifecycle.as_str()));
+            }
+        }
+        Some("templates") => {
+            for (loc, r) in layout::list_templates(tree)? {
+                rows.push(row(root, &loc, &r.name, "-"));
+            }
+        }
         Some(k) => {
             return Err(ShowError::Invalid(format!(
                 "unknown kind {k:?}; expected one of {}",
                 KINDS.join(", ")
             )));
         }
-    };
-    let mut rows = Vec::new();
-    for k in kinds {
-        match k {
-            "teamspaces" => {
-                for (loc, r) in layout::list_teamspaces(tree)? {
-                    rows.push(row(root, &loc, &r.name, lc(&r.lifecycle)));
-                }
-            }
-            "seats" => {
-                for (loc, r) in layout::all_seats(tree)? {
-                    rows.push(row(root, &loc, &r.name, lc(&r.lifecycle)));
-                }
-            }
-            "clones" => {
-                // Purge tombstones are inert records, not clones (§13).
-                for (loc, r) in layout::all_clones(tree)?
-                    .into_iter()
-                    .filter(|(_, r)| !r.is_tombstone())
-                {
-                    rows.push(row(root, &loc, &r.name, lc(&r.lifecycle)));
-                }
-            }
-            "applications" => {
-                for (loc, r) in layout::list_applications(tree)? {
-                    rows.push(row(root, &loc, &r.name, lc(&r.lifecycle)));
-                }
-            }
-            _ => {
-                for (loc, r) in layout::list_templates(tree)? {
-                    rows.push(row(root, &loc, &r.name, "-".into()));
-                }
-            }
-        }
     }
     Ok(rows)
 }
 
-fn row(root: &Path, loc: &ObjectLocation, name: &str, lifecycle: String) -> Row {
+fn row(root: &Path, loc: &ObjectLocation, name: &str, lifecycle: &str) -> Row {
     Row {
         id: loc.id.to_string(),
         name: name.to_owned(),
-        lifecycle,
+        lifecycle: lifecycle.to_owned(),
         path: object_path(root, loc),
     }
 }
@@ -152,9 +150,8 @@ pub fn show(tree: &dyn TreeRead, root: &Path, target: &str) -> Result<String, Sh
     let text = String::from_utf8(bytes).map_err(|e| {
         ShowError::Invalid(format!("{} is not UTF-8: {e}", loc.record_path.as_str()))
     })?;
-    if loc.id.kind() == IdKind::Template
-        && let Some(rec) = read_toml::<TemplateRecord>(tree, &loc.record_path)?
-    {
+    if loc.id.kind() == IdKind::Template {
+        let rec: TemplateRecord = parse_toml(&loc.record_path, text.as_bytes())?;
         return Ok(render_template(&rec));
     }
     if loc.id.kind() == IdKind::Seat {

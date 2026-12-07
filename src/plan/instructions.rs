@@ -7,7 +7,7 @@ use super::core_kinds::{Acc, mm, parse_args, write_action};
 use super::kind::{OrgKind, PlanBody, PlanCx, PlanError};
 use super::line_diff;
 use super::types::{Plan, PlanEffect, Reserved};
-use crate::bootstrap::instructions::{PatchedTree, cap_warning};
+use crate::bootstrap::instructions::cap_warning;
 use crate::daemon::registry::CallerInfo;
 use crate::model::ActionId;
 use crate::model::action::{ActionKind, AffectedObject};
@@ -17,6 +17,7 @@ use crate::model::common::BlobHash;
 use crate::store::instruction_source::{
     self as source, InstructionError, InstructionFile, InstructionTarget, ScopeKind,
 };
+use crate::store::tree::PatchedTree;
 use crate::store::tree::TreeRead;
 use crate::writer::{Applied, MutationCx, MutationError};
 use serde::{Deserialize, Serialize};

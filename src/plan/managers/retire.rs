@@ -41,7 +41,12 @@ pub fn release_clearing(
     if others_live {
         return Ok(None);
     }
-    let effect = node_manager_effect(&layout::graph_id(tree)?, Some(&nm), None, &graph_blob(tree)?);
+    let effect = node_manager_effect(
+        &layout::graph_id(tree)?,
+        Some(&nm),
+        None,
+        &graph_blob(tree)?,
+    );
     Ok(Some((effect, graph_relied_on(tree)?)))
 }
 

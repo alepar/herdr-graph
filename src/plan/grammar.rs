@@ -21,6 +21,25 @@ pub fn flag(words: &[String], name: &str) -> Option<String> {
     None
 }
 
+/// Every value of a repeatable `--name <v>` or `--name=<v>` flag.
+pub fn flag_values(words: &[String], name: &str) -> Vec<String> {
+    let eq = format!("{name}=");
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        if words[i] == name {
+            if let Some(v) = words.get(i + 1).filter(|v| !v.starts_with("--")) {
+                out.push(v.clone());
+            }
+            i += 1;
+        } else if let Some(v) = words[i].strip_prefix(&eq) {
+            out.push(v.to_owned());
+        }
+        i += 1;
+    }
+    out
+}
+
 /// Whether the bare flag `--x` is present.
 pub fn has(words: &[String], name: &str) -> bool {
     words.iter().any(|w| w == name)

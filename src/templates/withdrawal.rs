@@ -11,7 +11,7 @@ use crate::model::template::Relationship;
 use crate::ports::store::StoreError;
 use crate::store::layout;
 use crate::store::tree::TreeRead;
-use crate::templates::structure::read_seat_rec;
+use crate::templates::structure::read_record_by_id;
 use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -99,39 +99,22 @@ pub fn classify(app: &ApplicationRecord, others: &[ApplicationRecord], seat: &Se
     }
     let names = |v: &[&ApplicationRecord]| {
         v.iter()
-            .map(|a| a.name.clone())
+            .map(|a| a.name.as_str())
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let borrowed_from: Vec<&ApplicationRecord> = users
-        .iter()
-        .copied()
-        .filter(|o| {
-            app.reused
-                .iter()
-                .any(|r| &r.seat == seat && r.from.as_ref() == Some(&o.id))
-        })
-        .collect();
-    if borrowed_from.is_empty() {
-        Verdict::Keep(format!("reused by {}", names(&users)))
-    } else {
-        Verdict::Keep(format!("reused from {}", names(&borrowed_from)))
-    }
+    Verdict::Keep(format!("reused by {}", names(&users)))
 }
 
 /// Why retiring `seat` on behalf of `app` would be ambiguous, if it would.
 pub fn ambiguity(
-    tree: &dyn TreeRead,
     app: &ApplicationRecord,
     seat: &SeatRecord,
     clones: &[CloneRecord],
     others: &[ApplicationRecord],
-) -> Result<Option<String>, StoreError> {
-    for other in layout::list_applications(tree)?
-        .into_iter()
-        .map(|(_, a)| a)
-        .filter(|a| a.id != app.id)
-    {
+    all_apps: &[ApplicationRecord],
+) -> Option<String> {
+    for other in all_apps.iter().filter(|a| a.id != app.id) {
         let id = other.id.as_str();
         if seat
             .overrides
@@ -139,10 +122,10 @@ pub fn ambiguity(
             .iter()
             .any(|s| s.name.contains(id) || s.body.contains(id))
         {
-            return Ok(Some(format!(
+            return Some(format!(
                 "seat {} ({}) has instruction sections that name application {} ({id}); retiring it for {} is ambiguous",
                 seat.name, seat.id, other.name, app.name
-            )));
+            ));
         }
     }
     let occupied = clones
@@ -156,15 +139,15 @@ pub fn ambiguity(
                     .iter()
                     .any(|r| &r.thread == thread)
             }) {
-                return Ok(Some(format!(
+                return Some(format!(
                     "occupied seat {} ({}) participates seat-wide in thread {thread:?}, which application {} also contributes; \
                      withdrawing {} is ambiguous",
                     seat.name, seat.id, o.name, app.name
-                )));
+                ));
             }
         }
     }
-    Ok(None)
+    None
 }
 
 /// What withdrawing all of `app`'s contributions does, over its CURRENT membership (seats created by later
@@ -173,12 +156,20 @@ pub fn withdraw_plan(
     tree: &dyn TreeRead,
     app: &ApplicationRecord,
 ) -> Result<WithdrawalPreview, StoreError> {
-    let others = live_others(tree, app)?;
+    let all_apps: Vec<ApplicationRecord> = layout::list_applications(tree)?
+        .into_iter()
+        .map(|(_, a)| a)
+        .collect();
+    let others: Vec<ApplicationRecord> = all_apps
+        .iter()
+        .filter(|a| a.id != app.id && a.lifecycle == AppLifecycle::Active)
+        .cloned()
+        .collect();
     let mut retire = Vec::new();
     let mut keep = Vec::new();
     let mut repair_required = None;
     for id in membership(app) {
-        let Some((loc, seat)) = read_seat_rec(tree, &id)? else {
+        let Some((loc, seat)) = read_record_by_id::<SeatRecord>(tree, &id.to_any())? else {
             continue;
         };
         if seat.lifecycle == Lifecycle::Retired {
@@ -192,7 +183,7 @@ pub fn withdraw_plan(
                         .into_iter()
                         .map(|(_, c)| c)
                         .collect();
-                    repair_required = ambiguity(tree, app, &seat, &clones, &others)?;
+                    repair_required = ambiguity(app, &seat, &clones, &others, &all_apps);
                 }
                 retire.push(id);
             }

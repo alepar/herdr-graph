@@ -169,6 +169,17 @@ fn try_resolve(
     caller: &CallerInfo,
     snapshot_pane: Option<&PaneInfo>,
 ) -> Result<Resolution, StoreError> {
+    if caller.pane_id.is_none()
+        && caller.graph_clone.is_none()
+        && caller.graph_seat.is_none()
+        && snapshot_pane.is_none()
+        && caller.cwd.is_none()
+    {
+        return Ok(Resolution::Unbound {
+            candidates: vec![],
+            proposal: None,
+        });
+    }
     let all = facts(tree)?;
 
     if let Some(pane) = caller.pane_id.as_deref() {
@@ -243,9 +254,13 @@ fn try_resolve(
     {
         seats.push(f.seat.id.clone());
     }
+    let cwd_ts = seats
+        .is_empty()
+        .then(|| teamspace_by_cwd(&all, caller))
+        .flatten();
     let in_scope = |f: &Fact| -> bool {
         if seats.is_empty() {
-            teamspace_by_cwd(&all, caller).is_some_and(|t| t == f.ts.id)
+            cwd_ts.as_ref().is_some_and(|t| t == &f.ts.id)
         } else {
             seats.contains(&f.seat.id)
         }
@@ -338,66 +353,63 @@ pub fn proposal_words(
     place: Option<(&WorkspaceInfo, &TabInfo)>,
     res: &Resolution,
 ) -> Option<Vec<String>> {
+    let Resolution::Unbound { candidates, .. } = res else {
+        return None;
+    };
+    if !candidates.is_empty() {
+        return None; // moved clones: the user chooses
+    }
     let all = facts(tree).ok()?;
     let w = |parts: &[&str]| parts.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-    match res {
-        Resolution::Ambiguous { .. } => None,
-        Resolution::Bound { .. } => None,
-        Resolution::Unbound { candidates, .. } => {
-            if !candidates.is_empty() {
-                return None; // moved clones: the user chooses
-            }
-            let env_seat = caller
-                .graph_seat
-                .as_deref()
-                .and_then(|s| s.parse::<SeatId>().ok());
-            let env_clone = caller
-                .graph_clone
-                .as_deref()
-                .and_then(|s| s.parse::<CloneId>().ok());
-            let seat_of = |id: &SeatId| {
-                all.iter()
-                    .find(|f| &f.seat.id == id)
-                    .map(|f| (f.seat.clone(), f.ts.clone()))
-            };
-            let named_seat = env_seat.clone().or_else(|| {
-                env_clone
-                    .as_ref()
-                    .and_then(|c| all.iter().find(|f| &f.clone.id == c))
-                    .map(|f| f.seat.id.clone())
-            });
-            if let Some((seat, _)) = named_seat.as_ref().and_then(seat_of) {
-                if seat.lifecycle == Lifecycle::Retired {
-                    return Some(w(&["seat", "resurrect", seat.id.as_str()]));
-                }
-                let clone_retired = env_clone
-                    .as_ref()
-                    .and_then(|c| all.iter().find(|f| &f.clone.id == c))
-                    .is_some_and(|f| f.clone.lifecycle == CloneLifecycle::Retired);
-                if clone_retired {
-                    return Some(w(&["clone", "add", seat.id.as_str()]));
-                }
-            }
-            if let Some((ws, tab)) = place {
-                return if workspace_is_teamspace(tree, ws) {
-                    Some(w(&["seat", "adopt", &tab.id.to_string()]))
-                } else {
-                    Some(w(&["teamspace", "adopt", &ws.id.to_string()]))
-                };
-            }
-            let ts = named_seat
-                .as_ref()
-                .and_then(seat_of)
-                .map(|(_, ts)| ts.id)
-                .or_else(|| teamspace_by_cwd(&all, caller))?;
-            let name = pane_name(caller, snapshot_pane);
-            Some(vec![
-                "seat".into(),
-                "create".into(),
-                name,
-                "--teamspace".into(),
-                ts.to_string(),
-            ])
+    let env_seat = caller
+        .graph_seat
+        .as_deref()
+        .and_then(|s| s.parse::<SeatId>().ok());
+    let env_clone = caller
+        .graph_clone
+        .as_deref()
+        .and_then(|s| s.parse::<CloneId>().ok());
+    let seat_of = |id: &SeatId| {
+        all.iter()
+            .find(|f| &f.seat.id == id)
+            .map(|f| (f.seat.clone(), f.ts.clone()))
+    };
+    let named_seat = env_seat.clone().or_else(|| {
+        env_clone
+            .as_ref()
+            .and_then(|c| all.iter().find(|f| &f.clone.id == c))
+            .map(|f| f.seat.id.clone())
+    });
+    if let Some((seat, _)) = named_seat.as_ref().and_then(seat_of) {
+        if seat.lifecycle == Lifecycle::Retired {
+            return Some(w(&["seat", "resurrect", seat.id.as_str()]));
+        }
+        let clone_retired = env_clone
+            .as_ref()
+            .and_then(|c| all.iter().find(|f| &f.clone.id == c))
+            .is_some_and(|f| f.clone.lifecycle == CloneLifecycle::Retired);
+        if clone_retired {
+            return Some(w(&["clone", "add", seat.id.as_str()]));
         }
     }
+    if let Some((ws, tab)) = place {
+        return if workspace_is_teamspace(tree, ws) {
+            Some(w(&["seat", "adopt", &tab.id.to_string()]))
+        } else {
+            Some(w(&["teamspace", "adopt", &ws.id.to_string()]))
+        };
+    }
+    let ts = named_seat
+        .as_ref()
+        .and_then(seat_of)
+        .map(|(_, ts)| ts.id)
+        .or_else(|| teamspace_by_cwd(&all, caller))?;
+    let name = pane_name(caller, snapshot_pane);
+    Some(vec![
+        "seat".into(),
+        "create".into(),
+        name,
+        "--teamspace".into(),
+        ts.to_string(),
+    ])
 }

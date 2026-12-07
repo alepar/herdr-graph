@@ -482,7 +482,8 @@ async fn client_start_agent_retries_taken_name_with_pane_suffix() {
     );
     assert_eq!(*seen.lock().unwrap(), ["claude", "claude-w1-p2"]);
     seen.lock().unwrap().clear();
-    let StartOutcome::NeedsRevision { reason } = c.start_agent(start("w1:p9")).await.unwrap() else {
+    let StartOutcome::NeedsRevision { reason } = c.start_agent(start("w1:p9")).await.unwrap()
+    else {
         panic!("expected NeedsRevision")
     };
     assert!(reason.starts_with("agent_name_taken:"), "{reason}");

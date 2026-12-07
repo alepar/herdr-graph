@@ -1364,7 +1364,10 @@ fn daemon_floor_refuses_below_3_6_0_by_name() {
 fn publish_descriptor(
     state: &std::path::Path,
     software_version: &str,
-) -> (std::os::unix::net::UnixListener, herdr_threads::node::NodeUuid) {
+) -> (
+    std::os::unix::net::UnixListener,
+    herdr_threads::node::NodeUuid,
+) {
     use herdr_threads::daemon::paths::NodePaths;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let paths = NodePaths::resolve(state).unwrap();

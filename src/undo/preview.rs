@@ -24,7 +24,7 @@ use crate::store::layout;
 use crate::store::record::read_toml;
 use crate::store::tree::TreeRead;
 use crate::templates::document::{DocumentMember, FieldChange, TemplateDocument};
-use crate::templates::structure::read_template;
+use crate::templates::structure::read_record_by_id;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -795,7 +795,9 @@ pub fn template_inverse(tree: &dyn TreeRead, act: &ActionRecord) -> Result<Inver
         .ok_or_else(|| invalid(format!("action {} names no template", act.id)))?;
     let before = comp_doc(act, "before")?;
     let after = comp_doc(act, "after")?;
-    let Some((loc, rec)) = read_template(tree, &tpl)? else {
+    let Some((loc, rec)) =
+        read_record_by_id::<crate::model::template::TemplateRecord>(tree, &tpl.to_any())?
+    else {
         return Ok(Inverse::Conflict(format!(
             "template {tpl} no longer exists"
         )));

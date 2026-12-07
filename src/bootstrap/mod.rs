@@ -26,6 +26,7 @@ use crate::writer::worktree::{read_dirty, view_rev};
 use resolve::{Proposal, Resolution, proposal_words, resolve_caller};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -59,6 +60,14 @@ pub fn register_commands(reg: &mut Registry, deps: BootstrapDeps) {
     reg.command("seat.resolve", move |cx: CommandCtx, _args: Value| {
         let d = d.clone();
         async move {
+            enum PreResolve {
+                Reply(Value),
+                NeedsLive {
+                    head: CommitId,
+                    resolution: Resolution,
+                    words: Vec<String>,
+                },
+            }
             let snap = snapshot(&d).await;
             let caller = cx.caller;
             let pane = snap
@@ -72,25 +81,65 @@ pub fn register_commands(reg: &mut Registry, deps: BootstrapDeps) {
             };
             // The proposal's words first (a blocking read of the head), then the live facts its kind needs.
             let (d1, c1, p1, s1) = (d.clone(), caller.clone(), pane.clone(), snap.clone());
-            let words = tokio::task::spawn_blocking(move || {
-                proposal_words_at(&d1, &c1, p1.as_ref(), Some(&s1))
+            let pre = tokio::task::spawn_blocking(move || -> Result<PreResolve, CommandError> {
+                let store: &dyn Store = &*d1.plan.store;
+                let head = store.head().map_err(internal)?;
+                let view = CommitView {
+                    store,
+                    at: head.clone(),
+                };
+                let resolution = resolve_caller(&view, &c1, p1.as_ref());
+                let place = pane_in(&s1, &c1).map(|(w, t, _)| (w, t));
+                match proposal_words(&view, &c1, p1.as_ref(), place, &resolution) {
+                    None => Ok(PreResolve::Reply(build_seat_reply(
+                        &d1, &view, &head, &c1, resolution, None, None, None,
+                    )?)),
+                    Some(words) => Ok(PreResolve::NeedsLive {
+                        head,
+                        resolution,
+                        words,
+                    }),
+                }
             })
             .await
             .map_err(internal)??;
+            let (pre_head, pre_res, words) = match pre {
+                PreResolve::Reply(reply) => return Ok(reply),
+                PreResolve::NeedsLive {
+                    head,
+                    resolution,
+                    words,
+                } => (head, resolution, words),
+            };
             let mut facts = LiveFacts::new(snap);
             let mut gather_error = None;
-            if let Some(words) = words {
-                match live_facts_for(&d, &caller, &words).await {
-                    Ok(Some(f)) => facts = f,
-                    Ok(None) => {}
-                    Err(e) => gather_error = Some(e.message),
-                }
+            match live_facts_for(&d, &caller, &words).await {
+                Ok(Some(f)) => facts = f,
+                Ok(None) => {}
+                Err(e) => gather_error = Some(e.message),
             }
             tokio::task::spawn_blocking(move || {
-                seat_reply_live(
+                let store: &dyn Store = &*d.plan.store;
+                let head = store.head().map_err(internal)?;
+                let view = CommitView {
+                    store,
+                    at: head.clone(),
+                };
+                let (resolution, words) = if head == pre_head {
+                    (pre_res, Some(words))
+                } else {
+                    let resolution = resolve_caller(&view, &caller, pane.as_ref());
+                    let place = pane_in(&facts.snap, &caller).map(|(w, t, _)| (w, t));
+                    let words = proposal_words(&view, &caller, pane.as_ref(), place, &resolution);
+                    (resolution, words)
+                };
+                build_seat_reply(
                     &d,
+                    &view,
+                    &head,
                     &caller,
-                    pane.as_ref(),
+                    resolution,
+                    words,
                     Some(&facts),
                     gather_error.as_deref(),
                 )
@@ -116,25 +165,6 @@ fn pane_in<'a>(
             .iter()
             .find_map(|t| t.panes.iter().find(|p| p.id.0 == id).map(|p| (w, t, p)))
     })
-}
-
-/// The proposal words for the caller as the head stands now (no plan is created).
-fn proposal_words_at(
-    d: &BootstrapDeps,
-    caller: &CallerInfo,
-    pane: Option<&PaneInfo>,
-    snap: Option<&HerdrSnapshot>,
-) -> Result<Option<Vec<String>>, CommandError> {
-    let store: &dyn Store = &*d.plan.store;
-    let view = CommitView {
-        store,
-        at: store.head().map_err(internal)?,
-    };
-    let resolution = resolve_caller(&view, caller, pane);
-    let place = snap
-        .and_then(|s| pane_in(s, caller))
-        .map(|(w, t, _)| (w, t));
-    Ok(proposal_words(&view, caller, pane, place, &resolution))
 }
 
 /// The live facts the kind of `words` needs; `None` when it needs none.
@@ -329,29 +359,37 @@ pub struct SeatRef {
     pub threads_seat: Option<String>,
 }
 
+/// First active clone's `threads_seat` per seat, matching `who`'s committed binding index.
+fn threads_seats_map(tree: &dyn TreeRead) -> Result<HashMap<SeatId, String>, StoreError> {
+    let mut map = HashMap::new();
+    for (_, c) in layout::all_clones(tree)? {
+        if c.lifecycle == CloneLifecycle::Active
+            && !map.contains_key(&c.seat)
+            && let Some(link_seat) = c
+                .invitations
+                .iter()
+                .find_map(|i| i.link.as_ref().map(|l| l.seat.clone()))
+        {
+            map.insert(c.seat, link_seat);
+        }
+    }
+    Ok(map)
+}
+
 /// The [`SeatRef`] for `seat`. Integrity when `seat` is not in the pointer set.
 pub(crate) fn seat_ref(
-    tree: &dyn TreeRead,
     p: &Pointers,
+    threads_seats: &HashMap<SeatId, String>,
     seat: &SeatId,
 ) -> Result<SeatRef, StoreError> {
     let name = p
         .name(seat)
         .ok_or_else(|| unresolved(seat, "seat", seat))?
         .to_owned();
-    let threads_seat = layout::all_clones(tree)?
-        .into_iter()
-        .map(|(_, c)| c)
-        .filter(|c| &c.seat == seat && c.lifecycle == CloneLifecycle::Active)
-        .find_map(|c| {
-            c.invitations
-                .iter()
-                .find_map(|i| i.link.as_ref().map(|l| l.seat.clone()))
-        });
     Ok(SeatRef {
         seat: seat.clone(),
         name,
-        threads_seat,
+        threads_seat: threads_seats.get(seat).cloned(),
     })
 }
 
@@ -397,14 +435,37 @@ pub fn seat_reply_live(
         store,
         at: head.clone(),
     };
-    let root = d.plan.instance.as_path();
-
-    let mut resolution = resolve_caller(&view, caller, pane);
-    let mut proposal_error = None;
+    let resolution = resolve_caller(&view, caller, pane);
     let place = live
         .and_then(|l| pane_in(&l.snap, caller))
         .map(|(w, t, _)| (w, t));
-    if let Some(words) = proposal_words(&view, caller, pane, place, &resolution) {
+    let words = proposal_words(&view, caller, pane, place, &resolution);
+    build_seat_reply(
+        d,
+        &view,
+        &head,
+        caller,
+        resolution,
+        words,
+        live,
+        gather_error,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_seat_reply(
+    d: &BootstrapDeps,
+    view: &CommitView<'_>,
+    head: &CommitId,
+    caller: &CallerInfo,
+    mut resolution: Resolution,
+    words: Option<Vec<String>>,
+    live: Option<&LiveFacts>,
+    gather_error: Option<&str>,
+) -> Result<Value, CommandError> {
+    let root = d.plan.instance.as_path();
+    let mut proposal_error = None;
+    if let Some(words) = words {
         let created = match gather_error {
             Some(e) => Err(CommandError::unavailable(e.to_owned())),
             None => create_plan_facts(&d.plan, caller, words.clone(), live),
@@ -431,7 +492,7 @@ pub fn seat_reply_live(
     let mut reports: Vec<SeatRef> = Vec::new();
     let mut is_node_manager = false;
     let global_rules =
-        markdown_in(&view, root, &RepoPath::new("rules").map_err(internal)?).map_err(internal)?;
+        markdown_in(view, root, &RepoPath::new("rules").map_err(internal)?).map_err(internal)?;
     let (paths, pending_ops, invitations, reload_required, beads_query, beads_labels, instructions) =
         match &resolution {
             Resolution::Bound {
@@ -444,21 +505,22 @@ pub fn seat_reply_live(
                 // The node-manager suffix is computed only when an integrity error needs it.
                 let fail = |e: StoreError| {
                     let suffix = matches!(e, StoreError::Integrity { .. })
-                        .then(|| node_manager_suffix(&view, Some(seat)));
-                    resolve_error(e, &head, suffix.as_deref())
+                        .then(|| node_manager_suffix(view, Some(seat)));
+                    resolve_error(e, head, suffix.as_deref())
                 };
-                let bp = bound_paths(&view, root, seat, clone).map_err(fail)?;
-                let p = Pointers::load(&view).map_err(fail)?;
+                let bp = bound_paths(view, root, seat, clone).map_err(fail)?;
+                let p = Pointers::load(view).map_err(fail)?;
                 let chain = p.manager_chain(seat).map_err(fail)?;
+                let threads_seats = threads_seats_map(view).map_err(fail)?;
                 if let Some(m) = chain.first() {
-                    manager = json!(seat_ref(&view, &p, m).map_err(fail)?);
+                    manager = json!(seat_ref(&p, &threads_seats, m).map_err(fail)?);
                 }
                 if let Some(n) = p.live_node_manager() {
-                    node_manager = json!(seat_ref(&view, &p, &n).map_err(fail)?);
+                    node_manager = json!(seat_ref(&p, &threads_seats, &n).map_err(fail)?);
                     is_node_manager = &n == seat;
                 }
                 for r in p.reports(seat) {
-                    reports.push(seat_ref(&view, &p, &r).map_err(fail)?);
+                    reports.push(seat_ref(&p, &threads_seats, &r).map_err(fail)?);
                 }
                 let ops = pending_for(&d.journal, Some(seat), None).map_err(internal)?;
                 let mut labels = json!({
@@ -472,13 +534,13 @@ pub fn seat_reply_live(
                 (
                     bp.value,
                     serde_json::to_value(ops).map_err(internal)?,
-                    serde_json::to_value(pending_invitations(&view, clone)).map_err(internal)?,
+                    serde_json::to_value(pending_invitations(view, clone)).map_err(internal)?,
                     bp.reload_required,
                     json!(format!("bd list --label hg-seat:{seat}")),
                     labels,
                     {
                         let r =
-                            instructions::render_instructions(&view, &head, seat).map_err(fail)?;
+                            instructions::render_instructions(view, head, seat).map_err(fail)?;
                         json!({
                             "rev": r.rev,
                             "parts": r.parts.iter()
@@ -526,6 +588,14 @@ pub fn seat_reply_live(
     Ok(reply)
 }
 
+/// Whether the SessionStart hook should tell the session to run `/seat` given an existing [`Resolution`].
+pub fn wants_seat_prompt_for(graph_env: Option<&str>, res: Option<&Resolution>) -> bool {
+    if graph_env == Some("1") {
+        return true;
+    }
+    matches!(res, Some(Resolution::Bound { via, .. }) if via == "binding")
+}
+
 /// `seat --hook-prompt`: whether the SessionStart hook should tell the session to run `/seat`. True when `HERDR_GRAPH=1`
 /// (the pane was launched by graph) or when the pane id resolves to a bound live clone (spec §9, r2).
 pub fn wants_seat_prompt(
@@ -543,7 +613,8 @@ pub fn wants_seat_prompt(
         pane_id: Some(pane.to_owned()),
         ..CallerInfo::default()
     };
-    matches!(resolve_caller(tree, &caller, None), Resolution::Bound { via, .. } if via == "binding")
+    let res = resolve_caller(tree, &caller, None);
+    wants_seat_prompt_for(graph_env, Some(&res))
 }
 
 /// Render a `seat.resolve` reply as readable sections.

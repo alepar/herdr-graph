@@ -977,7 +977,10 @@ impl HerdrApi for FakeHerdr {
                 .cloned()
             else {
                 return Ok(StartOutcome::NeedsRevision {
-                    reason: format!("agent_name_taken: agent name {} is already in use", names[1]),
+                    reason: format!(
+                        "agent_name_taken: agent name {} is already in use",
+                        names[1]
+                    ),
                 });
             };
             st.agent_names.insert(req.pane.clone(), name);

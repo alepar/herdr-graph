@@ -122,6 +122,100 @@ fn under(dir: &RepoPath, p: &RepoPath) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn has_delete_under(edits: &EditSet, dir: &RepoPath) -> bool {
+    edits
+        .iter()
+        .any(|(p, e)| matches!(e, Edit::Delete) && is_under_dir(dir, p))
+}
+
+fn has_live_base_file_under(
+    base: &dyn TreeRead,
+    edits: &EditSet,
+    dir: &RepoPath,
+) -> Result<bool, StoreError> {
+    if !has_delete_under(edits, dir) {
+        return Ok(true);
+    }
+    for e in base.list_dir(dir)? {
+        let child = dir.join(&e.name)?;
+        match e.kind {
+            EntryKind::Dir => {
+                if has_live_base_file_under(base, edits, &child)? {
+                    return Ok(true);
+                }
+            }
+            _ => {
+                if !matches!(edits.get(&child), Some(Edit::Delete)) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn dir_is_live(base: &dyn TreeRead, edits: &EditSet, dir: &RepoPath) -> Result<bool, StoreError> {
+    if !has_delete_under(edits, dir) {
+        return Ok(true);
+    }
+    if edits
+        .iter()
+        .any(|(p, e)| matches!(e, Edit::Put(_)) && is_under_dir(dir, p))
+    {
+        return Ok(true);
+    }
+    has_live_base_file_under(base, edits, dir)
+}
+
+fn read_file_with_edits(
+    base: &dyn TreeRead,
+    edits: &EditSet,
+    p: &RepoPath,
+) -> Result<Option<Vec<u8>>, StoreError> {
+    match edits.get(p) {
+        Some(Edit::Put(b)) => Ok(Some(b.clone())),
+        Some(Edit::Delete) => Ok(None),
+        None => base.read_file(p),
+    }
+}
+
+fn list_dir_with_edits(
+    base: &dyn TreeRead,
+    edits: &EditSet,
+    p: &RepoPath,
+) -> Result<Vec<DirEntry>, StoreError> {
+    let mut names: BTreeMap<String, EntryKind> = BTreeMap::new();
+    for e in base.list_dir(p)? {
+        let child = p.join(&e.name)?;
+        let live = match e.kind {
+            EntryKind::Dir => dir_is_live(base, edits, &child)?,
+            _ => !matches!(edits.get(&child), Some(Edit::Delete)),
+        };
+        if live {
+            names.insert(e.name, e.kind);
+        }
+    }
+    for (path, e) in edits.iter() {
+        if !matches!(e, Edit::Put(_)) {
+            continue;
+        }
+        if let Some(rel) = under(p, path) {
+            match rel.split_once('/') {
+                Some((dir, _)) => {
+                    names.insert(dir.to_owned(), EntryKind::Dir);
+                }
+                None => {
+                    names.insert(rel, EntryKind::File);
+                }
+            }
+        }
+    }
+    Ok(names
+        .into_iter()
+        .map(|(name, kind)| DirEntry { name, kind })
+        .collect())
+}
+
 /// Base commit + pending edits. Reads see the edits. Used by writer mutations (hg-zmi.3+).
 pub struct Overlay<'a> {
     base: CommitView<'a>,
@@ -264,48 +358,6 @@ impl<'a> Overlay<'a> {
         Ok(moved)
     }
 
-    fn has_delete_under(&self, dir: &RepoPath) -> bool {
-        self.edits
-            .iter()
-            .any(|(p, e)| matches!(e, Edit::Delete) && is_under_dir(dir, p))
-    }
-
-    fn has_live_base_file_under(&self, dir: &RepoPath) -> Result<bool, StoreError> {
-        if !self.has_delete_under(dir) {
-            return Ok(true);
-        }
-        for e in self.base.list_dir(dir)? {
-            let child = dir.join(&e.name)?;
-            match e.kind {
-                EntryKind::Dir => {
-                    if self.has_live_base_file_under(&child)? {
-                        return Ok(true);
-                    }
-                }
-                _ => {
-                    if !matches!(self.edits.get(&child), Some(Edit::Delete)) {
-                        return Ok(true);
-                    }
-                }
-            }
-        }
-        Ok(false)
-    }
-
-    fn dir_is_live(&self, dir: &RepoPath) -> Result<bool, StoreError> {
-        if !self.has_delete_under(dir) {
-            return Ok(true);
-        }
-        if self
-            .edits
-            .iter()
-            .any(|(p, e)| matches!(e, Edit::Put(_)) && is_under_dir(dir, p))
-        {
-            return Ok(true);
-        }
-        self.has_live_base_file_under(dir)
-    }
-
     pub fn locate(&self, id: &AnyId) -> Result<Option<ObjectLocation>, StoreError> {
         <Self as TreeRead>::locate(self, id)
     }
@@ -319,44 +371,11 @@ impl<'a> Overlay<'a> {
 
 impl TreeRead for Overlay<'_> {
     fn read_file(&self, p: &RepoPath) -> Result<Option<Vec<u8>>, StoreError> {
-        match self.edits.get(p) {
-            Some(Edit::Put(b)) => Ok(Some(b.clone())),
-            Some(Edit::Delete) => Ok(None),
-            None => self.base.read_file(p),
-        }
+        read_file_with_edits(&self.base, &self.edits, p)
     }
 
     fn list_dir(&self, p: &RepoPath) -> Result<Vec<DirEntry>, StoreError> {
-        let mut names: BTreeMap<String, EntryKind> = BTreeMap::new();
-        for e in self.base.list_dir(p)? {
-            let child = p.join(&e.name)?;
-            let live = match e.kind {
-                EntryKind::Dir => self.dir_is_live(&child)?,
-                _ => !matches!(self.edits.get(&child), Some(Edit::Delete)),
-            };
-            if live {
-                names.insert(e.name, e.kind);
-            }
-        }
-        for (path, e) in self.edits.iter() {
-            if !matches!(e, Edit::Put(_)) {
-                continue;
-            }
-            if let Some(rel) = under(p, path) {
-                match rel.split_once('/') {
-                    Some((dir, _)) => {
-                        names.insert(dir.to_owned(), EntryKind::Dir);
-                    }
-                    None => {
-                        names.insert(rel, EntryKind::File);
-                    }
-                }
-            }
-        }
-        Ok(names
-            .into_iter()
-            .map(|(name, kind)| DirEntry { name, kind })
-            .collect())
+        list_dir_with_edits(&self.base, &self.edits, p)
     }
 
     fn locate(&self, id: &AnyId) -> Result<Option<ObjectLocation>, StoreError> {
@@ -371,5 +390,36 @@ impl TreeRead for Overlay<'_> {
             return self.base.locate(id);
         }
         layout::scan_locate(self, id)
+    }
+}
+
+/// A committed tree with pending file edits laid over it (reads only; used to size hooks before a plan applies).
+pub struct PatchedTree<'a> {
+    base: &'a dyn TreeRead,
+    edits: EditSet,
+}
+
+impl<'a> PatchedTree<'a> {
+    pub fn new(base: &'a dyn TreeRead) -> Self {
+        Self {
+            base,
+            edits: EditSet::default(),
+        }
+    }
+    pub fn put(&mut self, p: RepoPath, b: Vec<u8>) {
+        self.edits.put(p, b);
+    }
+    pub fn delete(&mut self, p: RepoPath) {
+        self.edits.delete(p);
+    }
+}
+
+impl TreeRead for PatchedTree<'_> {
+    fn read_file(&self, p: &RepoPath) -> Result<Option<Vec<u8>>, StoreError> {
+        read_file_with_edits(self.base, &self.edits, p)
+    }
+
+    fn list_dir(&self, p: &RepoPath) -> Result<Vec<DirEntry>, StoreError> {
+        list_dir_with_edits(self.base, &self.edits, p)
     }
 }
