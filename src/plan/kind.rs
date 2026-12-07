@@ -3,6 +3,7 @@
 use super::store::PlanStore;
 use super::types::{Plan, PlanEffect, PlanRequest, Reserved};
 use crate::daemon::registry::CallerInfo;
+use crate::journal::Journal;
 use crate::model::change::{ReliedOn, RequestKind};
 use crate::model::{CommitId, HerdrPaneId, PlanId, Timestamp};
 use crate::ports::herdr::{HerdrSnapshot, ProcessInfo};
@@ -213,16 +214,22 @@ impl KindRegistry {
         v
     }
 
-    /// Register one writer `Mutation` per organizational kind: the apply adapter (`apply.rs`).
-    pub fn register_mutations(self: &Arc<Self>, reg: &mut MutationRegistry, plans: Arc<PlanStore>) {
+    /// Register one shared writer `Mutation` for every organizational kind: the apply adapter (`apply.rs`).
+    pub fn register_mutations(
+        self: &Arc<Self>,
+        reg: &mut MutationRegistry,
+        plans: Arc<PlanStore>,
+        journal: Arc<Journal>,
+    ) {
         let instance = plans.instance();
+        let m = Arc::new(super::apply::OrgMutation {
+            kinds: self.clone(),
+            plans,
+            journal,
+            instance,
+        });
         for kind in self.kinds() {
-            let m = super::apply::OrgMutation {
-                kinds: self.clone(),
-                plans: plans.clone(),
-                instance: instance.clone(),
-            };
-            reg.register(crate::writer::kind_name(kind), Arc::new(m));
+            reg.register(crate::writer::kind_name(kind), m.clone());
         }
     }
 }

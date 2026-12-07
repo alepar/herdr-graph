@@ -3,6 +3,7 @@ use super::kind::PlanError;
 use crate::model::{AnyId, CloneId, CloneLifecycle, IdKind, Lifecycle, SeatId, TeamspaceId};
 use crate::store::layout;
 use crate::store::tree::TreeRead;
+use serde::de::DeserializeOwned;
 
 /// Flags that take no value; every other `--flag` consumes the following word.
 pub const BOOLEAN_FLAGS: &[&str] = &["--active", "--dormant", "--json", "--yes"];
@@ -38,6 +39,34 @@ pub fn flag_values(words: &[String], name: &str) -> Vec<String> {
         i += 1;
     }
     out
+}
+
+/// Every value of a repeatable `--name v` / `--name=v` flag, in order. Unlike `flag_values`, a value that
+/// starts with `--` is accepted (harness args often do).
+pub fn flags(words: &[String], name: &str) -> Vec<String> {
+    let eq = format!("{name}=");
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        if words[i] == name {
+            if let Some(v) = words.get(i + 1) {
+                out.push(v.clone());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(v) = words[i].strip_prefix(&eq) {
+            out.push(v.to_owned());
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Deserialize a snake_case CLI enum word (`harness`, `system_duty`, ...), turning mismatches into `Usage`.
+pub fn parse_enum<T: DeserializeOwned>(what: &str, s: &str) -> Result<T, PlanError> {
+    serde_json::from_value(serde_json::Value::String(s.to_owned()))
+        .map_err(|_| PlanError::Usage(format!("unknown {what} {s:?}")))
 }
 
 /// Whether the bare flag `--x` is present.
@@ -123,20 +152,28 @@ pub fn resolve_seat(tree: &dyn TreeRead, s: &str, scope: Scope) -> Result<SeatId
             None => Err(PlanError::Invalid(format!("no seat {id}"))),
         };
     }
-    let teamspaces = layout::list_teamspaces(tree)?;
-    let found = layout::all_seats(tree)?
+    let matches: Vec<_> = layout::all_seats(tree)?
         .into_iter()
         .filter(|(_, r)| {
             r.name == s && (r.lifecycle == Lifecycle::Retired) == (scope == Scope::Retired)
         })
-        .map(|(_, r)| {
-            let ts = teamspaces
-                .iter()
-                .find(|(_, t)| t.id == r.teamspace)
-                .map(|(_, t)| t.name.clone());
-            (r.id, format!("teamspace {}", ts.unwrap_or_default()))
-        })
+        .map(|(_, r)| r)
         .collect();
+    let found = if matches.len() > 1 {
+        let teamspaces = layout::list_teamspaces(tree)?;
+        matches
+            .into_iter()
+            .map(|r| {
+                let ts = teamspaces
+                    .iter()
+                    .find(|(_, t)| t.id == r.teamspace)
+                    .map(|(_, t)| t.name.clone());
+                (r.id, format!("teamspace {}", ts.unwrap_or_default()))
+            })
+            .collect()
+    } else {
+        matches.into_iter().map(|r| (r.id, String::new())).collect()
+    };
     pick("seat", s, found)
 }
 
@@ -147,22 +184,30 @@ pub fn resolve_clone(tree: &dyn TreeRead, s: &str, scope: Scope) -> Result<Clone
             None => Err(PlanError::Invalid(format!("no clone {id}"))),
         };
     }
-    let seats = layout::all_seats(tree)?;
-    let found = layout::all_clones(tree)?
+    let matches: Vec<_> = layout::all_clones(tree)?
         .into_iter()
         .filter(|(_, c)| {
             !c.is_tombstone()
                 && c.name == s
                 && (c.lifecycle == CloneLifecycle::Retired) == (scope == Scope::Retired)
         })
-        .map(|(_, c)| {
-            let seat = seats
-                .iter()
-                .find(|(_, st)| st.id == c.seat)
-                .map(|(_, st)| st.name.clone());
-            (c.id, format!("seat {}", seat.unwrap_or_default()))
-        })
+        .map(|(_, c)| c)
         .collect();
+    let found = if matches.len() > 1 {
+        let seats = layout::all_seats(tree)?;
+        matches
+            .into_iter()
+            .map(|c| {
+                let seat = seats
+                    .iter()
+                    .find(|(_, st)| st.id == c.seat)
+                    .map(|(_, st)| st.name.clone());
+                (c.id, format!("seat {}", seat.unwrap_or_default()))
+            })
+            .collect()
+    } else {
+        matches.into_iter().map(|c| (c.id, String::new())).collect()
+    };
     pick("clone", s, found)
 }
 

@@ -7,7 +7,7 @@ pub mod preview;
 #[cfg(test)]
 mod tests;
 
-pub use commands::{UndoDeps, register_commands};
+pub use commands::register_commands;
 
 use crate::model::change::RequestKind;
 use crate::plan::kind::KindRegistry;

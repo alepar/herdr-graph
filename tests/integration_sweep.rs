@@ -1578,7 +1578,11 @@ mod wiring {
         use herdr_graph::writer::mutation::kind_name;
 
         let dir = tempfile::tempdir().unwrap();
-        let (_kinds, muts) = mutation_registry(Arc::new(PlanStore::new(dir.path().join("plans"))));
+        let journal = Arc::new(
+            herdr_graph::journal::Journal::open(&dir.path().join("journal.sqlite3")).unwrap(),
+        );
+        let (_kinds, muts) =
+            mutation_registry(Arc::new(PlanStore::new(dir.path().join("plans"))), journal);
         let keys = muts.keys();
         let all = [
             K::TeamspaceCreate,
@@ -2500,8 +2504,11 @@ mod wiring {
             use herdr_graph::daemon::compose::mutation_registry;
             use herdr_graph::plan::store::PlanStore;
             let dir = tempfile::tempdir().unwrap();
+            let journal = Arc::new(
+                herdr_graph::journal::Journal::open(&dir.path().join("journal.sqlite3")).unwrap(),
+            );
             let (_kinds, muts) =
-                mutation_registry(Arc::new(PlanStore::new(dir.path().join("plans"))));
+                mutation_registry(Arc::new(PlanStore::new(dir.path().join("plans"))), journal);
             let keys = muts.keys();
             for key in [
                 "bookkeeping.threads_seat",

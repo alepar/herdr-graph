@@ -5,11 +5,11 @@
 //!
 //! Undo of an adoption is a release too (`undo_plan` / `undo_mutate`, called by the undo kind), so it never
 //! closes a tab.
-use super::core_kinds::{
-    Acc, SeatFacts, TsInfo, absent, basename, do_retire_seat, mm, parse_args, read_seat, read_ts,
-    rev_of, write_action,
-};
 use super::grammar::{self, Scope, positional};
+use super::helpers::{
+    Acc, SeatFacts, TsInfo, basename, do_retire_seat, do_retire_teamspace, mm, parse_args,
+    read_seat, read_ts, rev_of, write_action,
+};
 use super::kind::{OrgKind, PlanBody, PlanCx, PlanError};
 use super::managers::reparent::reparent_effects;
 use super::managers::retire::release_clearing;
@@ -18,70 +18,78 @@ use super::types::{Plan, PlanEffect, Reserved};
 use crate::daemon::registry::CallerInfo;
 use crate::model::action::{ActionKind, ActionRecord};
 use crate::model::change::RequestKind;
-use crate::model::common::{CloneLifecycle, Lifecycle, RetireMechanism, Retirement};
+use crate::model::common::{CloneLifecycle, Lifecycle, RetireMechanism};
 use crate::model::{ActionId, AnyId, SeatId, TeamspaceId};
-use crate::ports::store::StoreError;
+use crate::ports::store::{ObjectLocation, StoreError};
 use crate::store::layout;
 use crate::store::tree::TreeRead;
 use crate::writer::{Applied, MutationCx, MutationError};
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::HashMap;
 
-/// The live `adopt` action that bound `id` (a seat or a teamspace): its compensation names the object and nothing
-/// has undone it. A seat adoption also records its teamspace, so a teamspace is matched only by an action that
-/// names no seat.
-pub(crate) fn adoption(
-    tree: &dyn TreeRead,
-    id: &AnyId,
-) -> Result<Option<ActionRecord>, StoreError> {
-    let want = id.to_string();
-    let key = if matches!(id.kind(), crate::model::IdKind::Seat) {
-        "seat"
-    } else {
-        "teamspace"
-    };
-    Ok(layout::list_actions(tree)?
-        .into_iter()
-        .map(|(_, a)| a)
-        .find(|a| {
-            a.kind == ActionKind::Adopt
-                && a.undone_by.is_empty()
-                && a.compensation.get(key).and_then(|v| v.as_str()) == Some(want.as_str())
-                && (key == "seat" || !a.compensation.contains_key("seat"))
-        }))
+/// Index of live (not yet undone) `Adopt` actions keyed by the adopted `SeatId` or `TeamspaceId`.
+struct LiveAdoptions(HashMap<AnyId, ObjectLocation>);
+
+impl LiveAdoptions {
+    fn load(tree: &dyn TreeRead) -> Result<Self, StoreError> {
+        let mut by_target = HashMap::new();
+        for (loc, a) in layout::list_actions(tree)? {
+            if a.kind != ActionKind::Adopt || !a.undone_by.is_empty() {
+                continue;
+            }
+            if let Some(seat) = a.compensation.get("seat").and_then(|v| v.as_str()) {
+                if let Ok(id) = SeatId::parse(seat) {
+                    by_target.entry(id.to_any()).or_insert(loc);
+                }
+            } else if let Some(ts) = a.compensation.get("teamspace").and_then(|v| v.as_str())
+                && let Ok(id) = TeamspaceId::parse(ts)
+            {
+                by_target.entry(id.to_any()).or_insert(loc);
+            }
+        }
+        Ok(Self(by_target))
+    }
+
+    fn contains(&self, id: &AnyId) -> bool {
+        self.0.contains_key(id)
+    }
+
+    fn get(&self, id: &AnyId) -> Option<&ObjectLocation> {
+        self.0.get(id)
+    }
 }
 
 /// A release supersedes the live adopt action of what it releases: the action takes this op into `undone_by`,
 /// so it leaves the undo list and a direct undo is refused as already undone. When the release is an undo of
 /// that very action, `finalize` finds the op already there.
-fn supersede_adoption(cx: &mut MutationCx<'_>, id: &AnyId) -> Result<(), MutationError> {
-    let Some(a) = adoption(&cx.tree, id)? else {
+fn supersede_adoption(
+    cx: &mut MutationCx<'_>,
+    adoptions: &LiveAdoptions,
+    id: &AnyId,
+) -> Result<(), MutationError> {
+    let Some(loc) = adoptions.get(id) else {
         return Ok(());
     };
-    let loc = cx
-        .tree
-        .locate(&a.id.to_any())?
-        .ok_or_else(|| MutationError::Bug(format!("action {} vanished", a.id)))?;
-    let mut rec: ActionRecord = cx
-        .tree
-        .read_record(&loc.record_path)?
-        .ok_or_else(|| MutationError::Bug(format!("action {} vanished", a.id)))?;
+    let mut rec: ActionRecord = cx.tree.read_record(&loc.record_path)?.ok_or_else(|| {
+        MutationError::Bug(format!("action at {} vanished", loc.record_path.as_str()))
+    })?;
     if !rec.undone_by.contains(&cx.op) {
         rec.undone_by.push(cx.op.clone());
     }
-    cx.tree.put_record(loc.record_path, &mut rec)?;
+    cx.tree.put_record(loc.record_path.clone(), &mut rec)?;
     Ok(())
 }
 
 /// Refuse a seat that graph created or added to, or that is already gone.
-fn check_seat(tree: &dyn TreeRead, f: &SeatFacts) -> Result<(), PlanError> {
+fn check_seat(adoptions: &LiveAdoptions, f: &SeatFacts) -> Result<(), PlanError> {
     if f.rec.lifecycle == Lifecycle::Retired {
         return Err(PlanError::Invalid(format!(
             "seat {} is already retired",
             f.rec.name
         )));
     }
-    if adoption(tree, &f.rec.id.to_any())?.is_none() {
+    if !adoptions.contains(&f.rec.id.to_any()) {
         return Err(PlanError::Invalid(format!(
             "seat {} was created by graph, not adopted; use `seat retire`, which closes its tab",
             f.rec.name
@@ -135,7 +143,8 @@ pub(crate) fn seat_plan(
     reserved: &mut Reserved,
 ) -> Result<PlanBody, PlanError> {
     let f = read_seat(tree, seat)?;
-    check_seat(tree, &f)?;
+    let adoptions = LiveAdoptions::load(tree)?;
+    check_seat(&adoptions, &f)?;
     let _act: ActionId = reserved.get_or_mint("act");
     let mut effects = seat_effects(&f);
     effects.extend(reparent_effects(tree, std::slice::from_ref(&f.rec.id))?);
@@ -155,50 +164,18 @@ pub(crate) fn seat_plan(
     })
 }
 
-/// Drop the bindings of a released seat and of the clones this release retired.
-fn drop_bindings(
-    cx: &mut MutationCx<'_>,
-    seat: &SeatId,
-    act: &ActionId,
-) -> Result<(), MutationError> {
-    let f = read_seat(&cx.tree, seat).map_err(mm)?;
-    for (loc, c) in &f.clones {
-        if c.retired
-            .as_ref()
-            .is_some_and(|r| r.action.as_ref() == Some(act))
-        {
-            let mut c = c.clone();
-            c.runtime = absent();
-            cx.tree.put_record(loc.record_path.clone(), &mut c)?;
-        }
-    }
-    let mut rec = f.rec.clone();
-    rec.runtime = absent();
-    cx.tree.put_record(f.loc.record_path.clone(), &mut rec)?;
-    Ok(())
-}
-
-fn released_by(cx: &MutationCx<'_>) -> Retirement {
-    Retirement {
-        op: cx.op.clone(),
-        action: None,
-        at: cx.now,
-        mechanism: RetireMechanism::Released,
-    }
-}
-
 pub(crate) fn seat_mutate(
     cx: &mut MutationCx<'_>,
     seat: &SeatId,
     act: &ActionId,
 ) -> Result<Applied, MutationError> {
     let f = read_seat(&cx.tree, seat).map_err(mm)?;
-    check_seat(&cx.tree, &f).map_err(mm)?;
+    let adoptions = LiveAdoptions::load(&cx.tree)?;
+    check_seat(&adoptions, &f).map_err(mm)?;
     let clear = release_clearing(&cx.tree, std::slice::from_ref(seat))?.is_some();
-    supersede_adoption(cx, &seat.to_any())?;
+    supersede_adoption(cx, &adoptions, &seat.to_any())?;
     let mut acc = Acc::default();
     do_retire_seat(cx, seat, act, RetireMechanism::Released, &mut acc, false)?;
-    drop_bindings(cx, seat, act)?;
     if clear {
         set_node_manager(&mut cx.tree, None)?;
     }
@@ -214,22 +191,32 @@ pub(crate) fn seat_mutate(
 /// Live seats of a teamspace, in listing order.
 fn live_seats(tree: &dyn TreeRead, ts: &TsInfo) -> Result<Vec<SeatFacts>, PlanError> {
     let mut out = Vec::new();
-    for (_, s) in layout::list_seats(tree, &ts.loc.folder)? {
-        if s.lifecycle != Lifecycle::Retired {
-            out.push(read_seat(tree, &s.id)?);
+    for (loc, rec) in layout::list_seats(tree, &ts.loc.folder)? {
+        if rec.lifecycle != Lifecycle::Retired {
+            let clones = layout::list_clones(tree, &loc.folder)?;
+            out.push(SeatFacts {
+                loc,
+                rec,
+                ts: ts.clone(),
+                clones,
+            });
         }
     }
     Ok(out)
 }
 
-fn check_teamspace(tree: &dyn TreeRead, ts: &TsInfo) -> Result<Vec<SeatFacts>, PlanError> {
+fn check_teamspace(
+    tree: &dyn TreeRead,
+    adoptions: &LiveAdoptions,
+    ts: &TsInfo,
+) -> Result<Vec<SeatFacts>, PlanError> {
     if ts.rec.lifecycle == Lifecycle::Retired {
         return Err(PlanError::Invalid(format!(
             "teamspace {} is already retired",
             ts.rec.name
         )));
     }
-    if adoption(tree, &ts.rec.id.to_any())?.is_none() {
+    if !adoptions.contains(&ts.rec.id.to_any()) {
         return Err(PlanError::Invalid(format!(
             "teamspace {} was created by graph; use `teamspace retire`",
             ts.rec.name
@@ -238,7 +225,7 @@ fn check_teamspace(tree: &dyn TreeRead, ts: &TsInfo) -> Result<Vec<SeatFacts>, P
     let seats = live_seats(tree, ts)?;
     let mut graph_made = Vec::new();
     for f in &seats {
-        if adoption(tree, &f.rec.id.to_any())?.is_none() {
+        if !adoptions.contains(&f.rec.id.to_any()) {
             graph_made.push(f.rec.name.clone());
         }
     }
@@ -250,7 +237,7 @@ fn check_teamspace(tree: &dyn TreeRead, ts: &TsInfo) -> Result<Vec<SeatFacts>, P
         )));
     }
     for f in &seats {
-        check_seat(tree, f)?;
+        check_seat(adoptions, f)?;
     }
     Ok(seats)
 }
@@ -261,7 +248,8 @@ pub(crate) fn teamspace_plan(
     reserved: &mut Reserved,
 ) -> Result<PlanBody, PlanError> {
     let ts = read_ts(tree, id)?;
-    let seats = check_teamspace(tree, &ts)?;
+    let adoptions = LiveAdoptions::load(tree)?;
+    let seats = check_teamspace(tree, &adoptions, &ts)?;
     let _act: ActionId = reserved.get_or_mint("act");
     let archive = layout::archived_teamspace_dir(basename(&ts.loc.folder), id);
     let mut effects = vec![PlanEffect::new(
@@ -301,46 +289,18 @@ pub(crate) fn teamspace_mutate(
     act: &ActionId,
 ) -> Result<Applied, MutationError> {
     let ts = read_ts(&cx.tree, id).map_err(mm)?;
-    let seats = check_teamspace(&cx.tree, &ts).map_err(mm)?;
+    let adoptions = LiveAdoptions::load(&cx.tree)?;
+    let seats = check_teamspace(&cx.tree, &adoptions, &ts).map_err(mm)?;
     let mut acc = Acc::default();
     acc.retiring = seats.iter().map(|f| f.rec.id.clone()).collect();
     let releasing: Vec<SeatId> = acc.retiring.iter().cloned().collect();
     let clear = release_clearing(&cx.tree, &releasing)?.is_some();
     for f in &seats {
-        supersede_adoption(cx, &f.rec.id.to_any())?;
+        supersede_adoption(cx, &adoptions, &f.rec.id.to_any())?;
     }
-    supersede_adoption(cx, &id.to_any())?;
-    for f in &seats {
-        do_retire_seat(
-            cx,
-            &f.rec.id,
-            act,
-            RetireMechanism::Released,
-            &mut acc,
-            false,
-        )?;
-        drop_bindings(cx, &f.rec.id, act)?;
-    }
-    // Re-read: releasing the seats may have reparented this teamspace's own default_manager.
-    let mut rec = read_ts(&cx.tree, id).map_err(mm)?.rec;
-    let before = if rec.lifecycle == Lifecycle::Active {
-        "active"
-    } else {
-        "dormant"
-    };
-    rec.lifecycle = Lifecycle::Retired;
-    rec.retired = Some(Retirement {
-        action: Some(act.clone()),
-        ..released_by(cx)
-    });
-    rec.runtime = absent();
-    cx.tree.put_record(ts.loc.record_path.clone(), &mut rec)?;
-    acc.retired.insert(0, id.to_any());
-    acc.changed(id.to_any(), before, "retired");
-    cx.tree.move_dir(
-        &ts.loc.folder,
-        &layout::archived_teamspace_dir(basename(&ts.loc.folder), id),
-    )?;
+    supersede_adoption(cx, &adoptions, &id.to_any())?;
+    let seat_ids: Vec<SeatId> = seats.iter().map(|f| f.rec.id.clone()).collect();
+    do_retire_teamspace(cx, &ts, &seat_ids, act, RetireMechanism::Released, &mut acc)?;
     if clear {
         set_node_manager(&mut cx.tree, None)?;
     }
@@ -409,12 +369,6 @@ struct TeamspaceArgs {
     teamspace: String,
 }
 
-fn act_of(plan: &Plan) -> Result<ActionId, MutationError> {
-    plan.reserved
-        .get("act")
-        .ok_or_else(|| MutationError::Bug("plan reserved no act id".into()))
-}
-
 pub(crate) struct SeatRelease;
 
 impl OrgKind for SeatRelease {
@@ -447,7 +401,7 @@ impl OrgKind for SeatRelease {
     ) -> Result<Applied, MutationError> {
         let a: SeatArgs = parse_args(args).map_err(mm)?;
         let id = grammar::resolve_seat(&cx.tree, &a.seat, Scope::Live).map_err(mm)?;
-        seat_mutate(cx, &id, &act_of(plan)?)
+        seat_mutate(cx, &id, &plan.reserved.require("act")?)
     }
 }
 
@@ -483,7 +437,7 @@ impl OrgKind for TeamspaceRelease {
     ) -> Result<Applied, MutationError> {
         let a: TeamspaceArgs = parse_args(args).map_err(mm)?;
         let id = grammar::resolve_teamspace(&cx.tree, &a.teamspace, Scope::Live).map_err(mm)?;
-        teamspace_mutate(cx, &id, &act_of(plan)?)
+        teamspace_mutate(cx, &id, &plan.reserved.require("act")?)
     }
 }
 

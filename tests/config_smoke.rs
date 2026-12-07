@@ -200,13 +200,13 @@ impl Rig {
         register_core_kinds(&mut kinds);
         let kinds = Arc::new(kinds);
         let plans = Arc::new(PlanStore::new(instance.join(".graph-local/plans")));
+        let journal = Arc::new(Journal::open(&Journal::path_in(&instance)).unwrap());
         let mut reg = MutationRegistry::default();
-        kinds.register_mutations(&mut reg, plans.clone());
+        kinds.register_mutations(&mut reg, plans.clone(), journal.clone());
         register_mutations(&mut reg);
         reg.register("bookkeeping.test_set_model", Arc::new(TestSetModel));
         reg.register("bookkeeping.test_set_occupant", Arc::new(TestSetOccupant));
         let store = Arc::new(GitStore::open(&instance).unwrap());
-        let journal = Arc::new(Journal::open(&Journal::path_in(&instance)).unwrap());
         let clock = Arc::new(SystemClock);
         let writer = WriterCore::new(
             store.clone(),
@@ -219,6 +219,7 @@ impl Rig {
             kinds,
             plans,
             store: store.clone(),
+            journal: journal.clone(),
             writer: writer.clone(),
             clock: clock.clone(),
             instance: instance.clone(),

@@ -1,12 +1,12 @@
 //! Reparenting on seat retirement (spec §4.11). Apply side (`reparent`, from do_retire_seat; hg-k4l.26) and plan
 //! preview (`reparent_effects`; hg-k4l.27). Retirement routes never rewrite pointers themselves.
 use super::{default_manager_effect, seat_manager_effect, set_default_manager, set_seat_manager};
-use crate::model::manager::Pointers;
+use crate::model::manager::{PointerEdit, Pointers};
 use crate::model::{AnyId, SeatId, TeamspaceId};
 use crate::plan::types::PlanEffect;
 use crate::ports::store::StoreError;
+use crate::store::Overlay;
 use crate::store::tree::TreeRead;
-use crate::store::{Overlay, layout};
 use std::collections::BTreeSet;
 
 /// Compensation key of the rewrite list in every retirement action record.
@@ -66,12 +66,7 @@ struct Holders {
 /// pointer is archived with it). A teamspace retiring in the same mutation stays a holder: it is marked Retired
 /// after its seat loop, and the preview reads the pre-mutation tree, so it keeps its default_manager rewrite on
 /// its archived record (hg-k4l.56; decision hg-s2f, option A).
-fn holders(
-    pointers: &Pointers,
-    tree: &dyn TreeRead,
-    old: &SeatId,
-    retiring: &BTreeSet<SeatId>,
-) -> Result<Holders, StoreError> {
+fn holders(pointers: &Pointers, old: &SeatId, retiring: &BTreeSet<SeatId>) -> Holders {
     let mut seats: Vec<SeatId> = pointers
         .seats
         .iter()
@@ -79,16 +74,14 @@ fn holders(
         .map(|(id, _)| id.clone())
         .collect();
     seats.sort();
-    let mut teamspaces = Vec::new();
-    for (_, ts) in layout::list_teamspaces(tree)? {
-        if ts.lifecycle != crate::model::common::Lifecycle::Retired
-            && ts.default_manager.as_ref() == Some(old)
-        {
-            teamspaces.push(ts.id);
-        }
-    }
+    let mut teamspaces: Vec<TeamspaceId> = pointers
+        .default_managers
+        .iter()
+        .filter(|(id, mgr)| !pointers.retired_teamspaces.contains(*id) && mgr.as_ref() == Some(old))
+        .map(|(id, _)| id.clone())
+        .collect();
     teamspaces.sort();
-    Ok(Holders { seats, teamspaces })
+    Holders { seats, teamspaces }
 }
 
 /// A retiring seat's live holders, the target they move to, and the lenient-fallback note if one was taken.
@@ -101,12 +94,11 @@ type Target = (Holders, Option<SeatId>, Option<String>);
 /// not lenient, the error propagates (StoreError::Integrity → Fail::Data per hg-k4l.5).
 fn lazy_target(
     pointers: &Pointers,
-    tree: &dyn TreeRead,
     old: &SeatId,
     retiring: &BTreeSet<SeatId>,
     lenient: bool,
 ) -> Result<Option<Target>, StoreError> {
-    let h = holders(pointers, tree, old, retiring)?;
+    let h = holders(pointers, old, retiring);
     if h.seats.is_empty() && h.teamspaces.is_empty() {
         return Ok(None);
     }
@@ -139,10 +131,24 @@ pub fn reparent(
     retiring: &BTreeSet<SeatId>,
     lenient: bool,
 ) -> Result<(Vec<Rewrite>, Option<String>), StoreError> {
-    let pointers = Pointers::load(&*tree)?;
+    reparent_cached(tree, seat, retiring, lenient, &mut None)
+}
+
+/// Same as `reparent`, reusing and updating `cache` across multi-seat retirements so `Pointers` is loaded once.
+pub fn reparent_cached(
+    tree: &mut Overlay<'_>,
+    seat: &SeatId,
+    retiring: &BTreeSet<SeatId>,
+    lenient: bool,
+    cache: &mut Option<Pointers>,
+) -> Result<(Vec<Rewrite>, Option<String>), StoreError> {
+    let pointers = match cache.as_mut() {
+        Some(p) => p,
+        None => cache.insert(Pointers::load(&*tree)?),
+    };
     let mut retiring = retiring.clone();
     retiring.insert(seat.clone());
-    let Some((h, target, note)) = lazy_target(&pointers, &*tree, seat, &retiring, lenient)? else {
+    let Some((h, target, note)) = lazy_target(pointers, seat, &retiring, lenient)? else {
         return Ok((Vec::new(), None));
     };
     let mut out = Vec::new();
@@ -150,6 +156,10 @@ pub fn reparent(
         // The node manager has no manager; never point a seat at itself.
         let new = target.clone().filter(|t| *t != id);
         set_seat_manager(tree, &id, new.clone())?;
+        pointers.apply(&PointerEdit::SeatManager {
+            seat: id.clone(),
+            manager: new.clone(),
+        });
         out.push(Rewrite {
             holder: id.to_any(),
             field: "manager".into(),
@@ -159,6 +169,10 @@ pub fn reparent(
     }
     for id in h.teamspaces {
         set_default_manager(tree, &id, target.clone())?;
+        pointers.apply(&PointerEdit::DefaultManager {
+            teamspace: id.clone(),
+            manager: target.clone(),
+        });
         out.push(Rewrite {
             holder: id.to_any(),
             field: "default_manager".into(),
@@ -185,7 +199,7 @@ pub fn reparent_effects(
     let mut seats: Vec<(SeatId, SeatId, Option<SeatId>)> = Vec::new();
     let mut teamspaces: Vec<(TeamspaceId, SeatId, Option<SeatId>)> = Vec::new();
     for old in &retiring {
-        let Some((h, target, _)) = lazy_target(&pointers, tree, old, &retiring, false)? else {
+        let Some((h, target, _)) = lazy_target(&pointers, old, &retiring, false)? else {
             continue;
         };
         for id in h.seats {

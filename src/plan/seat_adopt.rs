@@ -5,11 +5,11 @@
 //!
 //! Planning has no Herdr access and the writer recomputes the plan from its args alone, so `bind_live_facts`
 //! folds the resolved tab, its panes, the observed run and the seats into the args.
-use super::core_kinds::{
-    Acc, TsInfo, ensure_ts_live, lc_value, mm, new_clone_record, parse_args, read_ts, rev_of,
-    seat_slug_for, write_action,
+use super::grammar::{self, Scope, flag, parse_enum, positional};
+use super::helpers::{
+    Acc, TsInfo, ensure_ts_live, lc_value, mm, new_clone_record, parse_args, read_ts, reject,
+    resolve_by_id_or_label, rev_of, seat_slug_for, write_action,
 };
-use super::grammar::{self, Scope, flag, positional};
 use super::kind::{LiveFacts, OrgKind, PlanBody, PlanCx, PlanError};
 use super::managers::first_seat;
 use super::types::{Plan, PlanEffect, Reserved};
@@ -31,7 +31,7 @@ use crate::reconcile::planner::TOKEN_KEY;
 use crate::store::layout;
 use crate::store::slug::unique_slug;
 use crate::store::tree::TreeRead;
-use crate::writer::{Applied, MutationCx, MutationError, Reject};
+use crate::writer::{Applied, MutationCx, MutationError};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -187,30 +187,23 @@ fn find_tab<'a>(
     snap: &'a HerdrSnapshot,
     target: &str,
 ) -> Result<(&'a WorkspaceInfo, &'a TabInfo), PlanError> {
-    let tabs = || {
-        snap.workspaces
-            .iter()
-            .flat_map(|w| w.tabs.iter().map(move |t| (w, t)))
-    };
-    if let Some(found) = tabs().find(|(_, t)| t.id.0 == target) {
-        return Ok(found);
-    }
-    let by_label: Vec<_> = tabs().filter(|(_, t)| t.label == target).collect();
-    match by_label.as_slice() {
-        [] => Err(PlanError::Invalid(format!("no Herdr tab {target:?}"))),
-        [one] => Ok(*one),
-        many => Err(PlanError::Invalid(format!(
-            "Herdr tab {target:?} is ambiguous: {}; use the id",
-            many.iter()
-                .map(|(w, t)| format!("{} ({})", t.id, w.label))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ))),
-    }
+    let tabs: Vec<(&'a WorkspaceInfo, &'a TabInfo)> = snap
+        .workspaces
+        .iter()
+        .flat_map(|w| w.tabs.iter().map(move |t| (w, t)))
+        .collect();
+    resolve_by_id_or_label(
+        &tabs,
+        "Herdr tab",
+        target,
+        |(_, t)| t.id.0.as_str(),
+        |(_, t)| t.label.as_str(),
+        |(w, _)| w.label.as_str(),
+    )
 }
 
 fn parse_harness(s: &str) -> Result<Harness, PlanError> {
-    serde_json::from_value(json!(s)).map_err(|_| PlanError::Usage(format!("unknown harness {s:?}")))
+    parse_enum("harness", s)
 }
 
 /// The seat's harness and which panes it adopts: panes running an agent of the seat's harness, every pane of a
@@ -554,13 +547,6 @@ impl OrgKind for SeatAdopt {
         let observed = cx.request.confirmed.as_ref().map(|c| &c.observed);
         for p in a.adopted() {
             let Some(planned) = &p.seat else { continue };
-            let reject = |reason: &str, explanation: String| {
-                MutationError::Reject(Reject {
-                    reason: reason.into(),
-                    explanation,
-                    current_revs: vec![],
-                })
-            };
             match observed
                 .and_then(|o| o.get("threads_seats"))
                 .and_then(|m| m.get(&p.pane_id.0))
@@ -587,22 +573,12 @@ impl OrgKind for SeatAdopt {
                 }
             }
         }
-        let seat_id: SeatId = plan
-            .reserved
-            .get("seat")
-            .ok_or_else(|| MutationError::Bug("plan reserved no seat id".into()))?;
-        let act: ActionId = plan
-            .reserved
-            .get("act")
-            .ok_or_else(|| MutationError::Bug("plan reserved no action id".into()))?;
+        let seat_id: SeatId = plan.reserved.require("seat")?;
+        let act: ActionId = plan.reserved.require("act")?;
         let adopted: Vec<&PaneArg> = a.adopted().collect();
         let mut clone_ids = Vec::new();
         for i in 0..adopted.len() {
-            clone_ids.push(
-                plan.reserved
-                    .get::<CloneId>(&format!("clone:{i}"))
-                    .ok_or_else(|| MutationError::Bug(format!("plan reserved no clone:{i} id")))?,
-            );
+            clone_ids.push(plan.reserved.require::<CloneId>(&format!("clone:{i}"))?);
         }
         let slug = seat_slug_for(&cx.tree, &ts.loc.folder, &a.name, &seat_id, None).map_err(mm)?;
         let seat_dir = layout::seat_dir(&ts.loc.folder, &slug);

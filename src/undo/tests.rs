@@ -143,6 +143,7 @@ fn fx_with_opt_out(opt_out: bool) -> Fx {
     register_kinds(&mut kinds);
     let kinds = Arc::new(kinds);
     let plans = Arc::new(PlanStore::new(root.join(".graph-local/plans")));
+    let journal = Arc::new(Journal::open(&Journal::path_in(&root)).unwrap());
     let mut reg = MutationRegistry::default();
     reg.register("bookkeeping.patch", Arc::new(Patch));
     reg.register(
@@ -153,16 +154,15 @@ fn fx_with_opt_out(opt_out: bool) -> Fx {
         crate::plan::managers::testing::SET_NODE_MANAGER_KEY,
         Arc::new(crate::plan::managers::testing::SetNodeManager),
     );
-    kinds.register_mutations(&mut reg, plans.clone());
+    kinds.register_mutations(&mut reg, plans.clone(), journal.clone());
     crate::observe::register_mutations(&mut reg);
     crate::reconcile::register_mutations(&mut reg);
     crate::threads::register_mutations(&mut reg);
     let store = Arc::new(GitStore::open(&root).unwrap());
-    let journal = Arc::new(Journal::open(&Journal::path_in(&root)).unwrap());
     let clock = Arc::new(ManualClock::new(t0()));
     let w = WriterCore::new(
         store.clone(),
-        journal,
+        journal.clone(),
         Arc::new(reg),
         clock.clone(),
         WriterConfig::default(),
@@ -171,6 +171,7 @@ fn fx_with_opt_out(opt_out: bool) -> Fx {
         kinds,
         plans,
         store: store.clone(),
+        journal,
         writer: w.clone(),
         clock: clock.clone(),
         instance: root,

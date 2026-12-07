@@ -1,19 +1,20 @@
 //! Remaining organizational kinds (override, participation, teamspace rename). Owned by hg-zmi.17.
 //! Supersession and reminders live in `ops` / `reminders`. Args shapes are normative for hg-zmi.12 (participation
 //! intent).
-use super::grammar::{self, Scope, flag, positional};
+use super::grammar::{self, Scope, flag, flags, parse_enum, positional};
+use super::helpers::{
+    SeatFacts, TsInfo, attribute, basename, live_seat, mm, parse_args, read_ts, rev_of,
+};
 use super::kind::{KindRegistry, OrgKind, PlanBody, PlanCx, PlanError};
 use super::types::{Plan, PlanEffect, Reserved};
 use crate::bootstrap::instructions::cap_warning;
 use crate::daemon::registry::CallerInfo;
-use crate::model::change::{ReliedOn, RequestKind, Version};
+use crate::model::change::{ReliedOn, RequestKind};
 use crate::model::clone::CloneRecord;
 use crate::model::common::{CloneLifecycle, Lifecycle, NameChange, NameSource};
 use crate::model::effective::{resolve_in, session_replacements};
 use crate::model::harness::Harness;
 use crate::model::seat::{InstructionSection, SeatRecord};
-use crate::model::teamspace::TeamspaceRecord;
-use crate::model::{AnyId, TeamspaceId};
 use crate::ports::store::{ObjectLocation, RepoPath};
 use crate::store::instruction_source::check_content;
 use crate::store::layout;
@@ -21,8 +22,7 @@ use crate::store::record::{read_toml, to_toml_bytes};
 use crate::store::slug::unique_slug;
 use crate::store::tree::PatchedTree;
 use crate::store::tree::TreeRead;
-use crate::writer::{Applied, MutationCx, MutationError, Reject};
-use serde::de::DeserializeOwned;
+use crate::writer::{Applied, MutationCx, MutationError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
@@ -39,34 +39,6 @@ pub fn register_kinds(reg: &mut KindRegistry) {
 // shared helpers
 // ---------------------------------------------------------------------------------------------
 
-fn parse_args<T: DeserializeOwned>(v: &serde_json::Value) -> Result<T, PlanError> {
-    serde_json::from_value(v.clone())
-        .map_err(|e| PlanError::Invalid(format!("malformed arguments: {e}")))
-}
-
-/// A state mismatch seen while applying: the op is rejected, not retried.
-fn mm(e: PlanError) -> MutationError {
-    match e {
-        PlanError::Store(s) => MutationError::Store(s),
-        other => MutationError::Reject(Reject {
-            reason: "invalid_request".into(),
-            explanation: other.to_string(),
-            current_revs: vec![],
-        }),
-    }
-}
-
-fn rev_of(id: impl Into<AnyId>, rev: u64) -> ReliedOn {
-    ReliedOn {
-        object: id.into(),
-        version: Version::Rev(rev),
-    }
-}
-
-fn basename(p: &RepoPath) -> &str {
-    p.as_str().rsplit('/').next().unwrap_or_default()
-}
-
 fn body(effects: Vec<PlanEffect>, relied_on: Vec<ReliedOn>, summary: String) -> PlanBody {
     PlanBody {
         effects,
@@ -75,62 +47,6 @@ fn body(effects: Vec<PlanEffect>, relied_on: Vec<ReliedOn>, summary: String) -> 
         repair_required: None,
         summary,
     }
-}
-
-/// Every value of a repeatable `--name v` / `--name=v` flag, in order. Unlike `grammar::flag`, a value that
-/// starts with `--` is accepted (harness args often do).
-fn flags(words: &[String], name: &str) -> Vec<String> {
-    let eq = format!("{name}=");
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < words.len() {
-        if words[i] == name {
-            if let Some(v) = words.get(i + 1) {
-                out.push(v.clone());
-            }
-            i += 2;
-            continue;
-        }
-        if let Some(v) = words[i].strip_prefix(&eq) {
-            out.push(v.to_owned());
-        }
-        i += 1;
-    }
-    out
-}
-
-struct TsInfo {
-    loc: ObjectLocation,
-    rec: TeamspaceRecord,
-}
-
-fn read_ts(tree: &dyn TreeRead, id: &TeamspaceId) -> Result<TsInfo, PlanError> {
-    let loc = layout::locate(tree, &id.to_any())?
-        .ok_or_else(|| PlanError::Invalid(format!("no teamspace {id}")))?;
-    let rec = read_toml::<TeamspaceRecord>(tree, &loc.record_path)?
-        .ok_or_else(|| PlanError::Invalid(format!("no teamspace {id}")))?;
-    Ok(TsInfo { loc, rec })
-}
-
-struct SeatFacts {
-    loc: ObjectLocation,
-    rec: SeatRecord,
-    clones: Vec<(ObjectLocation, CloneRecord)>,
-}
-
-fn live_seat(tree: &dyn TreeRead, seat_ref: &str) -> Result<SeatFacts, PlanError> {
-    let id = grammar::resolve_seat(tree, seat_ref, Scope::Live)?;
-    let loc = layout::locate(tree, &id.to_any())?
-        .ok_or_else(|| PlanError::Invalid(format!("no seat {id}")))?;
-    let rec = read_toml::<SeatRecord>(tree, &loc.record_path)?
-        .ok_or_else(|| PlanError::Invalid(format!("no seat {id}")))?;
-    if rec.lifecycle == Lifecycle::Retired {
-        return Err(PlanError::Invalid(format!(
-            "seat {id} is retired; use `seat resurrect`"
-        )));
-    }
-    let clones = layout::list_clones(tree, &loc.folder)?;
-    Ok(SeatFacts { loc, rec, clones })
 }
 
 struct CloneFacts {
@@ -149,13 +65,6 @@ fn live_clone(tree: &dyn TreeRead, clone_ref: &str) -> Result<CloneFacts, PlanEr
     }
     live_seat(tree, rec.seat.as_str())?; // the owning seat must be live too
     Ok(CloneFacts { loc, rec })
-}
-
-/// Seat edits made by an active-seat op carry the op as the seat's last attributed op (same rule as the core kinds).
-fn attribute(cx: &MutationCx<'_>, seat: &mut SeatRecord) {
-    if seat.lifecycle == Lifecycle::Active {
-        seat.activation.last_op = Some(cx.op.clone());
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -410,10 +319,7 @@ impl OrgKind for SeatOverride {
         let seat = positional(words, 0).ok_or_else(usage)?;
         let mut set = OverrideSet::default();
         if let Some(h) = flag(words, "--harness") {
-            set.harness = Some(
-                serde_json::from_value(json!(h))
-                    .map_err(|_| PlanError::Usage(format!("unknown harness {h:?}")))?,
-            );
+            set.harness = Some(parse_enum("harness", &h)?);
         }
         set.model = flag(words, "--model");
         if let Some(a) = flags(words, "--args").pop() {
@@ -860,7 +766,7 @@ pub(crate) mod testkit {
     use crate::model::change::{ChangeRequest, Requester};
     use crate::model::common::{Availability, Binding, Occupant};
     use crate::model::operation::OpState;
-    use crate::model::{CloneId, HerdrPaneId, PlanId, SeatId};
+    use crate::model::{AnyId, CloneId, HerdrPaneId, PlanId, SeatId};
     use crate::ports::clock::ManualClock;
     use crate::ports::store::Store;
     use crate::store::GitStore;
@@ -977,17 +883,17 @@ pub(crate) mod testkit {
         extra(&mut kinds);
         let kinds = Arc::new(kinds);
         let plans = Arc::new(PlanStore::new(root.join(".graph-local/plans")));
+        let journal = Arc::new(Journal::open(&Journal::path_in(&root)).unwrap());
         let mut reg = MutationRegistry::default();
-        kinds.register_mutations(&mut reg, plans.clone());
+        kinds.register_mutations(&mut reg, plans.clone(), journal.clone());
         super::super::ops::register_mutations(&mut reg);
         reg.register("bookkeeping.test_occupy", Arc::new(TestOccupy));
         reg.register("bookkeeping.test_channel", Arc::new(TestChannel));
         let store = Arc::new(GitStore::open(&root).unwrap());
-        let journal = Arc::new(Journal::open(&Journal::path_in(&root)).unwrap());
         let clock = Arc::new(ManualClock::new(t0()));
         let w = WriterCore::new(
             store.clone(),
-            journal,
+            journal.clone(),
             Arc::new(reg),
             clock.clone(),
             WriterConfig::default(),
@@ -996,6 +902,7 @@ pub(crate) mod testkit {
             kinds,
             plans,
             store: store.clone(),
+            journal,
             writer: w.clone(),
             clock: clock.clone(),
             instance: root.clone(),
@@ -1142,6 +1049,7 @@ mod tests {
     use super::testkit::*;
     use super::*;
     use crate::model::operation::OpState;
+    use crate::model::teamspace::TeamspaceRecord;
 
     fn kinds_of(sp: &super::super::types::StoredPlan) -> Vec<String> {
         sp.plan.effects.iter().map(|e| e.kind.clone()).collect()

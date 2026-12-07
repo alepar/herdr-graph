@@ -8,15 +8,13 @@
 //! `clone.rebind` re-points a clone at a pane and does not move the seat; it is not a placement change and stays
 //! allowed (it is how a stale binding is repaired). No kind moves a seat between teamspaces today; one that does
 //! must emit an effect this table refuses.
-use super::{
-    GRAPH_NODE_MANAGER, NODE_MANAGER_SET_USAGE, graph_blob, graph_relied_on, node_manager_effect,
-};
+use super::{NODE_MANAGER_SET_USAGE, graph_node_manager_effect};
 use crate::model::change::ReliedOn;
 use crate::model::common::{CloneLifecycle, Lifecycle};
 use crate::model::manager::live_node_manager;
 use crate::model::{AnyId, CloneId, SeatId};
 use crate::plan::kind::PlanError;
-use crate::plan::types::PlanEffect;
+use crate::plan::types::{PlanEffect, effect_kind};
 use crate::ports::store::StoreError;
 use crate::store::layout;
 use crate::store::tree::TreeRead;
@@ -41,31 +39,26 @@ pub fn release_clearing(
     if others_live {
         return Ok(None);
     }
-    let effect = node_manager_effect(
-        &layout::graph_id(tree)?,
-        Some(&nm),
-        None,
-        &graph_blob(tree)?,
-    );
-    Ok(Some((effect, graph_relied_on(tree)?)))
+    Ok(Some(graph_node_manager_effect(tree, Some(&nm), None)?))
 }
 
 pub fn refuse_node_manager_retirement(
     tree: &dyn TreeRead,
     effects: &[PlanEffect],
 ) -> Result<(), PlanError> {
-    let Some(nm) = live_node_manager(tree)? else {
+    if !effects.iter().any(PlanEffect::is_retire_or_close) {
+        return Ok(());
+    }
+    let Some(nm) = layout::read_graph(tree)?.node_manager_seat else {
         return Ok(());
     };
-    let (loc, rec) = layout::all_seats(tree)?
-        .into_iter()
-        .find(|(_, s)| s.id == nm)
-        .ok_or_else(|| PlanError::Invalid(format!("node manager {nm} has no seat record")))?;
-    let live: BTreeSet<CloneId> = layout::list_clones(tree, &loc.folder)?
-        .into_iter()
-        .filter(|(_, c)| c.lifecycle != CloneLifecycle::Retired)
-        .map(|(_, c)| c.id)
-        .collect();
+    let all_seats = layout::all_seats(tree)?;
+    let Some((loc, rec)) = all_seats.iter().find(|(_, s)| s.id == nm) else {
+        return Ok(());
+    };
+    if rec.lifecycle == Lifecycle::Retired {
+        return Ok(());
+    }
     let (seat, ts): (AnyId, AnyId) = (nm.to_any(), rec.teamspace.to_any());
     let refuse = |what: &str| {
         Err(PlanError::Invalid(format!(
@@ -80,45 +73,69 @@ pub fn refuse_node_manager_retirement(
         )))
     };
     // A release is clean only when it clears the role and takes every live seat with it.
-    let released: BTreeSet<SeatId> = effects
-        .iter()
-        .filter(|e| e.kind == "seat.release")
-        .filter_map(|e| SeatId::try_from(e.object.clone()).ok())
-        .collect();
-    let clears = effects.iter().any(|e| {
-        e.kind == GRAPH_NODE_MANAGER
-            && e.detail.get("from").and_then(|v| v.as_str()) == Some(nm.as_str())
-            && e.detail.get("to").is_some_and(|v| v.is_null())
-    });
-    let clean_release = clears
-        && layout::all_seats(tree)?
+    let clears = effects.iter().any(|e| e.clears_node_manager(&nm));
+    let clean_release = if clears {
+        let released: BTreeSet<SeatId> = effects
             .iter()
-            .all(|(_, s)| s.lifecycle == Lifecycle::Retired || released.contains(&s.id));
+            .filter(|e| e.kind == effect_kind::SEAT_RELEASE)
+            .filter_map(|e| SeatId::try_from(e.object.clone()).ok())
+            .collect();
+        all_seats
+            .iter()
+            .all(|(_, s)| s.lifecycle == Lifecycle::Retired || released.contains(&s.id))
+    } else {
+        false
+    };
+    for e in effects {
+        match (e.kind.as_str(), &e.object) {
+            (effect_kind::SEAT_RETIRE, o) if *o == seat => return refuse("retired"),
+            (effect_kind::SEAT_RELEASE, o) if *o == seat && !clean_release => {
+                return refuse_release();
+            }
+            (effect_kind::SEAT_DEACTIVATE, o) if *o == seat => return refuse("deactivated"),
+            (effect_kind::RUNTIME_CLOSE_TAB, o) if *o == seat => {
+                return refuse("moved or closed");
+            }
+            (effect_kind::TEAMSPACE_RETIRE | effect_kind::RUNTIME_CLOSE_WORKSPACE, o)
+                if *o == ts =>
+            {
+                return refuse("moved or closed");
+            }
+            (effect_kind::TEAMSPACE_RELEASE, o) if *o == ts && !clean_release => {
+                return refuse_release();
+            }
+            _ => {}
+        }
+    }
+    let has_clone_effect = effects.iter().any(|e| {
+        matches!(
+            e.kind.as_str(),
+            effect_kind::CLONE_RETIRE | effect_kind::RUNTIME_CLOSE_PANE
+        )
+    });
+    if !has_clone_effect {
+        return Ok(());
+    }
+    let live: BTreeSet<CloneId> = layout::list_clones(tree, &loc.folder)?
+        .into_iter()
+        .filter(|(_, c)| c.lifecycle != CloneLifecycle::Retired)
+        .map(|(_, c)| c.id)
+        .collect();
+    if live.is_empty() {
+        return Ok(());
+    }
     let covers_all_clones = |kind: &str| {
         let hit: BTreeSet<CloneId> = effects
             .iter()
             .filter(|e| e.kind == kind)
             .filter_map(|e| CloneId::try_from(e.object.clone()).ok())
             .collect();
-        !live.is_empty() && live.is_subset(&hit)
+        live.is_subset(&hit)
     };
-    for e in effects {
-        match (e.kind.as_str(), &e.object) {
-            ("seat.retire", o) if *o == seat => return refuse("retired"),
-            ("seat.release", o) if *o == seat && !clean_release => return refuse_release(),
-            ("seat.deactivate", o) if *o == seat => return refuse("deactivated"),
-            ("runtime.close_tab", o) if *o == seat => return refuse("moved or closed"),
-            ("teamspace.retire" | "runtime.close_workspace", o) if *o == ts => {
-                return refuse("moved or closed");
-            }
-            ("teamspace.release", o) if *o == ts && !clean_release => return refuse_release(),
-            _ => {}
-        }
-    }
-    if covers_all_clones("clone.retire") {
+    if covers_all_clones(effect_kind::CLONE_RETIRE) {
         return refuse("retired");
     }
-    if covers_all_clones("runtime.close_pane") {
+    if covers_all_clones(effect_kind::RUNTIME_CLOSE_PANE) {
         return refuse("deactivated");
     }
     Ok(())

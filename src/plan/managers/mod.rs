@@ -17,7 +17,7 @@ pub mod reparent;
 pub mod retire;
 
 use super::kind::{KindRegistry, PlanError};
-use super::types::PlanEffect;
+use super::types::{PlanEffect, effect_kind};
 use crate::model::change::{ReliedOn, Version};
 use crate::model::common::BlobHash;
 use crate::model::graph::GraphRecord;
@@ -25,7 +25,7 @@ use crate::model::seat::SeatRecord;
 use crate::model::teamspace::TeamspaceRecord;
 use crate::model::{GraphId, SeatId, TeamspaceId};
 use crate::ports::store::{StoreError, unresolved};
-use crate::store::record::to_toml_bytes;
+use crate::store::record::{parse_toml, to_toml_bytes};
 use crate::store::tree::TreeRead;
 use crate::store::{Overlay, layout};
 use crate::writer::MutationError;
@@ -34,9 +34,7 @@ use serde_json::json;
 /// The one spelling of the node-manager command in messages (warning, refusals).
 pub const NODE_MANAGER_SET_USAGE: &str = "herdr-graph plan node-manager set <seat>";
 /// Plan effect kinds for pointer writes.
-pub const SEAT_MANAGER: &str = "seat.manager";
-pub const TEAMSPACE_DEFAULT_MANAGER: &str = "teamspace.default_manager";
-pub const GRAPH_NODE_MANAGER: &str = "graph.node_manager_seat";
+pub use effect_kind::{GRAPH_NODE_MANAGER, SEAT_MANAGER, TEAMSPACE_DEFAULT_MANAGER};
 
 /// Registers ManagerEdit (`edit`) and NodeManagerSet (`node_manager`); called from `register_core_kinds`.
 pub fn register_kinds(reg: &mut KindRegistry) {
@@ -127,6 +125,36 @@ pub fn node_manager_effect(
     )
 }
 
+/// Read `graph.toml` once and build `(node_manager_effect, graph_relied_on)`.
+pub fn graph_node_manager_effect(
+    tree: &dyn TreeRead,
+    from: Option<&SeatId>,
+    to: Option<&SeatId>,
+) -> Result<(PlanEffect, ReliedOn), StoreError> {
+    let path = layout::graph_toml();
+    let bytes = tree.read_file(&path)?.ok_or_else(|| StoreError::Corrupt {
+        path: path.as_str().into(),
+        reason: "missing".into(),
+    })?;
+    let graph: GraphRecord = parse_toml(&path, &bytes)?;
+    let graph_id = graph.graph_id().map_err(|e| StoreError::Corrupt {
+        path: path.as_str().into(),
+        reason: format!(
+            "instance_id {:?} does not form a graph id: {e}",
+            graph.instance_id
+        ),
+    })?;
+    let sha = git2::Oid::hash_object(git2::ObjectType::Blob, &bytes)
+        .map(|o| BlobHash(o.to_string()))
+        .map_err(|e| StoreError::Git(e.to_string()))?;
+    let effect = node_manager_effect(&graph_id, from, to, &sha);
+    let relied = ReliedOn {
+        object: graph_id.to_any(),
+        version: Version::Blob(sha),
+    };
+    Ok((effect, relied))
+}
+
 /// Record writes on the overlay; each returns the previous value.
 pub fn set_seat_manager(
     tree: &mut Overlay<'_>,
@@ -177,22 +205,10 @@ pub fn apply_pointer_effects(
     effects: &[PlanEffect],
 ) -> Result<(), MutationError> {
     for e in effects {
-        if !matches!(
-            e.kind.as_str(),
-            SEAT_MANAGER | TEAMSPACE_DEFAULT_MANAGER | GRAPH_NODE_MANAGER
-        ) {
+        if !e.is_pointer_write() {
             continue;
         }
-        let to: Option<SeatId> = e
-            .detail
-            .get("to")
-            .cloned()
-            .map(serde_json::from_value)
-            .transpose()
-            .map_err(|err| {
-                MutationError::Bug(format!("{} {}: malformed to: {err}", e.kind, e.object))
-            })?
-            .flatten();
+        let to = e.pointer_to()?;
         let bug =
             |err: crate::model::ids::IdError| MutationError::Bug(format!("{}: {err}", e.kind));
         match e.kind.as_str() {

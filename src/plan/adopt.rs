@@ -4,8 +4,8 @@
 //!
 //! Planning has no Herdr access and the writer recomputes the plan from its args alone, so `plan.create` takes
 //! one snapshot (`OrgKind::needs_live`) and `bind_live` folds the resolved workspace into the args.
-use super::core_kinds::{Acc, lc_value, mm, parse_args, write_action};
 use super::grammar::{flag, positional};
+use super::helpers::{Acc, lc_value, mm, parse_args, resolve_by_id_or_label, write_action};
 use super::kind::{OrgKind, PlanBody, PlanCx, PlanError};
 use super::types::{Plan, PlanEffect, Reserved};
 use crate::daemon::registry::CallerInfo;
@@ -98,37 +98,15 @@ impl OrgKind for TeamspaceAdopt {
         snap: &HerdrSnapshot,
     ) -> Result<serde_json::Value, PlanError> {
         let workspace = args["workspace"].as_str().unwrap_or_default();
-        let by_id: Vec<_> = snap
-            .workspaces
-            .iter()
-            .filter(|w| w.id.0 == workspace)
-            .collect();
-        let found = if by_id.is_empty() {
-            snap.workspaces
-                .iter()
-                .filter(|w| w.label == workspace)
-                .collect()
-        } else {
-            by_id
-        };
-        let w = match found.as_slice() {
-            [] => {
-                return Err(PlanError::Invalid(format!(
-                    "no Herdr workspace {workspace:?}"
-                )));
-            }
-            [w] => *w,
-            many => {
-                let list = many
-                    .iter()
-                    .map(|w| format!("{} ({})", w.id, w.label))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Err(PlanError::Invalid(format!(
-                    "Herdr workspace {workspace:?} is ambiguous: {list}; use the id"
-                )));
-            }
-        };
+        let all: Vec<_> = snap.workspaces.iter().collect();
+        let w = resolve_by_id_or_label(
+            &all,
+            "Herdr workspace",
+            workspace,
+            |w| w.id.0.as_str(),
+            |w| w.label.as_str(),
+            |w| w.label.as_str(),
+        )?;
         let name = args["name"]
             .as_str()
             .map_or_else(|| w.label.clone(), str::to_owned);
@@ -202,14 +180,8 @@ impl OrgKind for TeamspaceAdopt {
     ) -> Result<Applied, MutationError> {
         let a: TeamspaceAdoptArgs = parse_args(args).map_err(mm)?;
         Self::check(&cx.tree, &a).map_err(mm)?;
-        let id: TeamspaceId = plan
-            .reserved
-            .get("teamspace")
-            .ok_or_else(|| MutationError::Bug("plan reserved no teamspace id".into()))?;
-        let act: ActionId = plan
-            .reserved
-            .get("act")
-            .ok_or_else(|| MutationError::Bug("plan reserved no action id".into()))?;
+        let id: TeamspaceId = plan.reserved.require("teamspace")?;
+        let act: ActionId = plan.reserved.require("act")?;
         let taken = layout::taken_slugs(&cx.tree, &layout::teamspaces_root())?;
         let dir = layout::teamspace_dir(&unique_slug(&a.name, id.suffix6(), &taken));
         let mut rec = TeamspaceRecord {

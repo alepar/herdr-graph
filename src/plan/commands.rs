@@ -28,12 +28,13 @@ pub struct PlanDeps {
     pub kinds: Arc<KindRegistry>,
     pub plans: Arc<PlanStore>,
     pub store: Arc<dyn Store>,
+    pub journal: Arc<Journal>,
     pub writer: Arc<dyn Writer>,
     pub clock: Arc<dyn Clock>,
     pub instance: PathBuf,
 }
 
-const APPLY_POLL: Duration = Duration::from_millis(50);
+const APPLY_BACKOFF_MS: [u64; 5] = [2, 5, 10, 25, 50];
 
 fn plan_err(e: PlanError) -> CommandError {
     match e {
@@ -176,16 +177,14 @@ pub fn create_plan_live(
     create_plan_facts(deps, caller, words, facts.as_ref())
 }
 
-/// `create_plan_live` with the per-pane facts (`gather_live`) a kind asked for through `OrgKind::live_panes`.
-pub fn create_plan_facts(
+fn build_and_store_plan(
     deps: &PlanDeps,
     caller: &CallerInfo,
-    words: Vec<String>,
+    kind: &dyn OrgKind,
+    mut args: Value,
+    supersedes: Option<OpId>,
     live: Option<&LiveFacts>,
 ) -> Result<Value, CommandError> {
-    let (words, supersedes) = take_supersedes(words)?;
-    let (kind, rest) = deps.kinds.resolve(&words).map_err(plan_err)?;
-    let mut args = kind.parse(&rest, caller).map_err(plan_err)?;
     if kind.needs_live() {
         let facts = live.ok_or_else(|| {
             CommandError::unavailable(
@@ -209,7 +208,7 @@ pub fn create_plan_facts(
         now: deps.clock.now(),
         instance: &deps.instance,
     };
-    let plan = make_plan(&*kind, &pcx, args, Reserved::default()).map_err(plan_err)?;
+    let plan = make_plan(kind, &pcx, args, Reserved::default()).map_err(plan_err)?;
     let stored = StoredPlan {
         hash: plan_hash(&plan),
         plan,
@@ -220,6 +219,19 @@ pub fn create_plan_facts(
     };
     deps.plans.put(&stored).map_err(io_err)?;
     Ok(plan_json(&stored))
+}
+
+/// `create_plan_live` with the per-pane facts (`gather_live`) a kind asked for through `OrgKind::live_panes`.
+pub fn create_plan_facts(
+    deps: &PlanDeps,
+    caller: &CallerInfo,
+    words: Vec<String>,
+    live: Option<&LiveFacts>,
+) -> Result<Value, CommandError> {
+    let (words, supersedes) = take_supersedes(words)?;
+    let (kind, rest) = deps.kinds.resolve(&words).map_err(plan_err)?;
+    let args = kind.parse(&rest, caller).map_err(plan_err)?;
+    build_and_store_plan(deps, caller, &*kind, args, supersedes, live)
 }
 
 fn load_plan(deps: &PlanDeps, id: &str) -> Result<StoredPlan, CommandError> {
@@ -261,6 +273,17 @@ pub fn admit_apply_with(
     extra: serde_json::Map<String, Value>,
 ) -> Result<OpId, CommandError> {
     let stored = load_plan(deps, plan)?;
+    admit_stored(deps, caller, stored, confirm, mode, extra)
+}
+
+fn admit_stored(
+    deps: &PlanDeps,
+    caller: &CallerInfo,
+    stored: StoredPlan,
+    confirm: Option<&str>,
+    mode: &str,
+    extra: serde_json::Map<String, Value>,
+) -> Result<OpId, CommandError> {
     let Some(confirm) = confirm else {
         return Err(CommandError::bad_request(
             "confirmation required; there is no bypass",
@@ -318,9 +341,7 @@ fn terminal(s: OpState) -> bool {
 
 /// `{op, state, commit?, rejection?}` for the op's current journal state (does not wait).
 pub fn op_result(deps: &PlanDeps, op: &OpId) -> Result<Value, CommandError> {
-    if let Ok(journal) = Journal::open(&Journal::path_in(&deps.instance))
-        && let Ok(Some(row)) = journal.get(op)
-    {
+    if let Ok(Some(row)) = deps.journal.get(op) {
         let mut v = json!({ "op": op, "state": row.state });
         if let Some(c) = row.commit {
             v["commit"] = json!(c);
@@ -337,15 +358,20 @@ pub fn op_result(deps: &PlanDeps, op: &OpId) -> Result<Value, CommandError> {
     Ok(json!({ "op": op, "state": state }))
 }
 
-/// Poll the writer every 50 ms until the op is terminal or the request deadline passes, then report it
-/// (state `admitted`/`applying` when it is still running).
+/// Poll the writer with ramping backoff `[2, 5, 10, 25, 50]` ms until the op is terminal or the
+/// request deadline passes, then report it (state `admitted`/`applying` when it is still running).
 pub async fn wait_result(deps: &PlanDeps, op: &OpId) -> Result<Value, CommandError> {
     let deadline = budget::wait_until(Duration::from_secs(25));
+    let mut step = 0usize;
     loop {
         match deps.writer.status(op).map_err(writer_err)? {
             Some(s) if terminal(s) => break,
             _ if tokio::time::Instant::now() >= deadline => break,
-            _ => tokio::time::sleep(APPLY_POLL).await,
+            _ => {
+                let ms = APPLY_BACKOFF_MS[step.min(APPLY_BACKOFF_MS.len() - 1)];
+                step += 1;
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            }
         }
     }
     op_result(deps, op)
@@ -390,27 +416,49 @@ pub async fn gather_live(
         .await
         .map_err(|e| CommandError::unavailable(format!("herdr snapshot: {e}")))?;
     let panes = kind.live_panes(args, &snap);
+    let seats_port = if panes.iter().any(|(_, resolve)| *resolve) {
+        Some(
+            src.seats
+                .as_ref()
+                .ok_or_else(|| {
+                    CommandError::unavailable(
+                        "this change reads threads seats and the daemon has no threads connection",
+                    )
+                })?
+                .clone(),
+        )
+    } else {
+        None
+    };
     let mut facts = LiveFacts::new(snap);
+    let mut proc_set = tokio::task::JoinSet::new();
+    let mut seat_set = tokio::task::JoinSet::new();
     for (pane, resolve) in panes {
-        facts.processes.insert(
-            pane.clone(),
-            herdr.process_info(&pane).await.map_err(|e| e.to_string()),
-        );
+        let herdr = herdr.clone();
+        let p = pane.clone();
+        proc_set.spawn(async move {
+            let res = herdr.process_info(&p).await.map_err(|e| e.to_string());
+            (p, res)
+        });
         if resolve {
-            let seats = src.seats.as_ref().ok_or_else(|| {
-                CommandError::unavailable(
-                    "this change reads threads seats and the daemon has no threads connection",
-                )
-            })?;
-            facts.seats.insert(
-                pane.clone(),
-                seats
+            let seats = seats_port.as_ref().expect("checked above").clone();
+            seat_set.spawn(async move {
+                let res = seats
                     .seat_for(&pane)
                     .await
                     .map(|s| s.map(|s| s.0))
-                    .map_err(|e| e.to_string()),
-            );
+                    .map_err(|e| e.to_string());
+                (pane, res)
+            });
         }
+    }
+    while let Some(res) = proc_set.join_next().await {
+        let (pane, info) = res.map_err(|e| CommandError::internal(e.to_string()))?;
+        facts.processes.insert(pane, info);
+    }
+    while let Some(res) = seat_set.join_next().await {
+        let (pane, seat) = res.map_err(|e| CommandError::internal(e.to_string()))?;
+        facts.seats.insert(pane, seat);
     }
     Ok(facts)
 }
@@ -423,17 +471,19 @@ pub async fn create_plan_async(
     caller: CallerInfo,
     words: Vec<String>,
 ) -> Result<Value, CommandError> {
-    let (clean, _) = take_supersedes(words.clone())?;
+    let (clean, supersedes) = take_supersedes(words)?;
     let (kind, rest) = deps.kinds.resolve(&clean).map_err(plan_err)?;
+    let args = kind.parse(&rest, &caller).map_err(plan_err)?;
     let facts = if kind.needs_live() {
-        let args = kind.parse(&rest, &caller).map_err(plan_err)?;
         Some(gather_live(src, &*kind, &args).await?)
     } else {
         None
     };
-    tokio::task::spawn_blocking(move || create_plan_facts(&deps, &caller, words, facts.as_ref()))
-        .await
-        .map_err(|e| CommandError::internal(e.to_string()))?
+    tokio::task::spawn_blocking(move || {
+        build_and_store_plan(&deps, &caller, &*kind, args, supersedes, facts.as_ref())
+    })
+    .await
+    .map_err(|e| CommandError::internal(e.to_string()))?
 }
 
 /// The threads seats `plan.apply` hands the mutation as observed facts: one `seat_for` per pane the kind names.
@@ -450,11 +500,24 @@ async fn admission_seats(
             "this change reads threads seats and the daemon has no threads connection",
         )
     })?;
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, pane) in panes.into_iter().enumerate() {
+        let seats = seats.clone();
+        set.spawn(async move {
+            let res = seats.seat_for(&pane).await;
+            (idx, pane, res)
+        });
+    }
+    let mut results = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        results.push(joined.map_err(|e| CommandError::internal(e.to_string()))?);
+    }
+    results.sort_by_key(|(idx, _, _)| *idx);
     let mut by_pane = serde_json::Map::new();
-    for pane in panes {
-        match seats.seat_for(&pane).await {
+    for (_, pane, res) in results {
+        match res {
             Ok(Some(seat)) => {
-                by_pane.insert(pane.0.clone(), json!(seat.0));
+                by_pane.insert(pane.0, json!(seat.0));
             }
             Ok(None) => {
                 return Err(CommandError::unavailable(format!(
@@ -496,8 +559,11 @@ pub fn register_commands_live(reg: &mut Registry, deps: PlanDeps, src: LiveSourc
         let d = d.clone();
         async move {
             let plan = str_arg(&args, "plan")
-                .ok_or_else(|| CommandError::bad_request("plan.show needs {plan}"))?;
-            show_plan(&d, plan)
+                .ok_or_else(|| CommandError::bad_request("plan.show needs {plan}"))?
+                .to_owned();
+            tokio::task::spawn_blocking(move || show_plan(&d, &plan))
+                .await
+                .map_err(|e| CommandError::internal(e.to_string()))?
         }
     });
     let d = deps;
@@ -510,17 +576,16 @@ pub fn register_commands_live(reg: &mut Registry, deps: PlanDeps, src: LiveSourc
                 .to_owned();
             let confirm = str_arg(&args, "confirm").map(str::to_owned);
             let mode = str_arg(&args, "mode").unwrap_or("relay").to_owned();
-            let panes = {
+            let (stored, panes) = {
                 let d = d.clone();
-                let plan = plan.clone();
                 tokio::task::spawn_blocking(move || {
                     let stored = load_plan(&d, &plan)?;
-                    Ok::<_, CommandError>(
-                        d.kinds
-                            .get(stored.plan.request.kind)
-                            .map(|k| k.admission_seat_panes(&stored.plan.request.args))
-                            .unwrap_or_default(),
-                    )
+                    let panes = d
+                        .kinds
+                        .get(stored.plan.request.kind)
+                        .map(|k| k.admission_seat_panes(&stored.plan.request.args))
+                        .unwrap_or_default();
+                    Ok::<_, CommandError>((stored, panes))
                 })
                 .await
                 .map_err(|e| CommandError::internal(e.to_string()))??
@@ -530,7 +595,7 @@ pub fn register_commands_live(reg: &mut Registry, deps: PlanDeps, src: LiveSourc
                 let d = d.clone();
                 let caller = cx.caller.clone();
                 tokio::task::spawn_blocking(move || {
-                    admit_apply_with(&d, &caller, &plan, confirm.as_deref(), &mode, extra)
+                    admit_stored(&d, &caller, stored, confirm.as_deref(), &mode, extra)
                 })
                 .await
                 .map_err(|e| CommandError::internal(e.to_string()))??

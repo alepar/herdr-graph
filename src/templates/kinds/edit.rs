@@ -808,6 +808,9 @@ impl OrgKind for TemplateEdit {
                     }
                 }
             }
+            if !ae.adds.is_empty() {
+                acc.pointers = None;
+            }
             app.contributions
                 .relationships
                 .retain(|r| !ae.rel_removed.contains(r));

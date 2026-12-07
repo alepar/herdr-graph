@@ -7,6 +7,11 @@ pub struct PlanStore {
     dir: PathBuf,
 }
 
+#[derive(serde::Deserialize)]
+struct CreatedAt {
+    created_at: Timestamp,
+}
+
 impl PlanStore {
     pub fn new(dir: PathBuf) -> Self {
         Self { dir }
@@ -59,7 +64,7 @@ impl PlanStore {
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            let Ok(stored) = serde_json::from_slice::<StoredPlan>(&std::fs::read(&path)?) else {
+            let Ok(stored) = serde_json::from_slice::<CreatedAt>(&std::fs::read(&path)?) else {
                 continue;
             };
             if stored.created_at < cutoff {

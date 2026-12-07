@@ -129,13 +129,13 @@ fn fx_with_opt_out(opt_out: bool) -> Fx {
         crate::plan::managers::reparent::testing::SET_POINTER_KEY,
         Arc::new(crate::plan::managers::reparent::testing::SetPointer),
     );
-    kinds.register_mutations(&mut reg, plans.clone());
-    let store = Arc::new(GitStore::open(&root).unwrap());
     let journal = Arc::new(Journal::open(&Journal::path_in(&root)).unwrap());
+    kinds.register_mutations(&mut reg, plans.clone(), journal.clone());
+    let store = Arc::new(GitStore::open(&root).unwrap());
     let clock = Arc::new(ManualClock::new(t0()));
     let w = WriterCore::new(
         store.clone(),
-        journal,
+        journal.clone(),
         Arc::new(reg),
         clock.clone(),
         WriterConfig::default(),
@@ -144,6 +144,7 @@ fn fx_with_opt_out(opt_out: bool) -> Fx {
         kinds,
         plans,
         store: store.clone(),
+        journal,
         writer: w.clone(),
         clock,
         instance: root,

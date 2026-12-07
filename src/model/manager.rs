@@ -29,6 +29,7 @@ pub struct SeatPointer {
 pub struct Pointers {
     pub seats: BTreeMap<SeatId, SeatPointer>,
     pub default_managers: BTreeMap<TeamspaceId, Option<SeatId>>,
+    pub retired_teamspaces: BTreeSet<TeamspaceId>,
     pub node_manager_seat: Option<SeatId>,
 }
 
@@ -57,6 +58,9 @@ impl Pointers {
     pub fn load(tree: &dyn TreeRead) -> Result<Self, StoreError> {
         let mut p = Pointers::default();
         for (ts_loc, ts) in layout::list_teamspaces(tree)? {
+            if ts.lifecycle == Lifecycle::Retired {
+                p.retired_teamspaces.insert(ts.id.clone());
+            }
             p.default_managers.insert(ts.id, ts.default_manager);
             for (_, s) in layout::list_seats(tree, &ts_loc.folder)? {
                 p.seats.insert(
@@ -84,6 +88,9 @@ impl Pointers {
             ..Default::default()
         };
         for ts in teamspaces {
+            if ts.lifecycle == Lifecycle::Retired {
+                p.retired_teamspaces.insert(ts.id.clone());
+            }
             p.default_managers
                 .insert(ts.id.clone(), ts.default_manager.clone());
         }

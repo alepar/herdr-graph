@@ -126,8 +126,27 @@ pub fn list_ops(
     filter: &OpsFilter,
     limit: usize,
 ) -> Result<Vec<OpSummary>, JournalError> {
+    let states: &[OpState] = if filter.unresolved {
+        &[
+            OpState::Admitted,
+            OpState::Applying,
+            OpState::Rejected,
+            OpState::Failed,
+        ]
+    } else {
+        &[]
+    };
+    let fetch_limit = if !filter.unresolved
+        && filter.seat.is_none()
+        && filter.teamspace.is_none()
+        && filter.clone.is_none()
+    {
+        limit
+    } else {
+        ALL
+    };
     let mut out = Vec::new();
-    for row in journal.list(&[], ALL)? {
+    for row in journal.list(states, fetch_limit)? {
         if out.len() >= limit {
             break;
         }
@@ -511,22 +530,35 @@ pub fn register_commands(reg: &mut Registry, deps: OpsDeps) {
                 clone: None,
                 unresolved,
             };
-            list_json(&d.journal, d.store.as_ref(), &filter, limit).map_err(err)
+            tokio::task::spawn_blocking(move || {
+                list_json(&d.journal, d.store.as_ref(), &filter, limit).map_err(err)
+            })
+            .await
+            .map_err(|e| CommandError::internal(e.to_string()))?
         }
     });
     let d = deps.clone();
     reg.command("ops.get", move |_cx: CommandCtx, args: Value| {
         let d = d.clone();
         async move {
-            op_detail(&d.journal, d.store.as_ref(), &id_arg::<OpId>(&args, "op")?).map_err(err)
+            let op: OpId = id_arg(&args, "op")?;
+            tokio::task::spawn_blocking(move || {
+                op_detail(&d.journal, d.store.as_ref(), &op).map_err(err)
+            })
+            .await
+            .map_err(|e| CommandError::internal(e.to_string()))?
         }
     });
     let d = deps.clone();
     reg.command("ops.cancel", move |_cx: CommandCtx, args: Value| {
         let d = d.clone();
         async move {
-            let reply =
-                cancel(&d.journal, &id_arg::<OpId>(&args, "op")?, d.clock.now()).map_err(jerr)?;
+            let op: OpId = id_arg(&args, "op")?;
+            let reply = tokio::task::spawn_blocking(move || {
+                cancel(&d.journal, &op, d.clock.now()).map_err(jerr)
+            })
+            .await
+            .map_err(|e| CommandError::internal(e.to_string()))??;
             if reply.result == CancelResult::Refused {
                 return Err(CommandError::rejected(reply.message));
             }

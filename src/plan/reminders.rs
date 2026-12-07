@@ -7,7 +7,7 @@ use crate::journal::{Journal, OpRow};
 use crate::model::common::Lifecycle;
 use crate::model::operation::OpState;
 use crate::model::seat::SeatRecord;
-use crate::model::{OpId, Timestamp};
+use crate::model::{OpId, SeatId, Timestamp};
 use crate::ports::clock::Clock;
 use crate::ports::store::Store;
 use crate::ports::threads::{OpKey, Severity, ThreadRef, ThreadsPort};
@@ -15,6 +15,7 @@ use crate::store::layout;
 use crate::store::record::read_toml;
 use crate::store::tree::CommitView;
 use chrono::Duration as Span;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -63,83 +64,95 @@ fn notice_body(row: &OpRow) -> String {
     )
 }
 
-impl ReminderScheduler {
-    /// The requester's channel thread: its seat must exist, be live, and have a managed channel.
-    fn thread_of(&self, row: &OpRow) -> Option<(ThreadRef, String)> {
-        let seat = row.request.requester.seat.as_ref()?;
-        let head = self.store.head().ok()?;
-        let view = CommitView {
-            store: &*self.store,
-            at: head,
-        };
-        let loc = layout::locate(&view, &seat.to_any()).ok()??;
-        let rec: SeatRecord = read_toml(&view, &loc.record_path).ok()??;
-        if rec.lifecycle == Lifecycle::Retired {
-            return None;
-        }
-        let epoch = crate::threads::namespace::epoch(&view).ok()?;
-        rec.channel.thread_id.map(|id| (ThreadRef(id), epoch))
-    }
+fn sent_count(journal: &Journal, op: &OpId, epoch: &str) -> u32 {
+    journal
+        .meta_get(&crate::threads::namespace::salt(
+            epoch,
+            &reminder_count_key(op),
+        ))
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+}
 
-    fn sent_count(&self, op: &OpId, epoch: &str) -> u32 {
-        self.journal
-            .meta_get(&crate::threads::namespace::salt(
-                epoch,
-                &reminder_count_key(op),
-            ))
+/// Pure decision pass: which ops owe a notice right now. After downtime only the latest due notice is sent.
+fn compute_due(journal: &Journal, store: &dyn Store, now: Timestamp) -> Vec<Due> {
+    let Ok(rows) = journal.list(&[OpState::Rejected, OpState::Failed], usize::MAX >> 1) else {
+        return vec![];
+    };
+    if rows.is_empty() {
+        return vec![];
+    }
+    let Ok(head) = store.head() else {
+        return vec![];
+    };
+    let view = CommitView { store, at: head };
+    let Ok(epoch) = crate::threads::namespace::epoch(&view) else {
+        return vec![];
+    };
+    let mut seat_threads: HashMap<SeatId, Option<ThreadRef>> = HashMap::new();
+    let mut out = Vec::new();
+    for row in rows {
+        let Some(seat) = row.request.requester.seat.as_ref() else {
+            continue;
+        };
+        if journal
+            .meta_get(&reminders_stopped_key(&row.op))
             .ok()
             .flatten()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0)
-    }
-
-    /// Pure decision pass: which ops owe a notice right now. After downtime only the latest due notice is sent.
-    fn due(&self, now: Timestamp) -> Vec<Due> {
-        let Ok(rows) = self
-            .journal
-            .list(&[OpState::Rejected, OpState::Failed], usize::MAX >> 1)
-        else {
-            return vec![];
-        };
-        let mut out = Vec::new();
-        for row in rows {
-            if self
-                .journal
-                .meta_get(&reminders_stopped_key(&row.op))
-                .ok()
-                .flatten()
-                .is_some()
-            {
-                continue;
-            }
-            let Some((thread, epoch)) = self.thread_of(&row) else {
-                continue;
-            };
-            let sent = self.sent_count(&row.op, &epoch);
-            let elapsed = now - row.updated_at;
-            let due_count = SCHEDULE_HOURS
-                .iter()
-                .filter(|h| elapsed >= Span::hours(**h))
-                .count() as u32;
-            if due_count <= sent {
-                continue;
-            }
-            out.push(Due {
-                epoch,
-                op: row.op.clone(),
-                index: due_count - 1,
-                thread,
-                body: notice_body(&row),
-            });
+            .is_some()
+        {
+            continue;
         }
-        out
+        let sent = sent_count(journal, &row.op, &epoch);
+        if sent >= SCHEDULE_HOURS.len() as u32 {
+            continue;
+        }
+        let elapsed = now - row.updated_at;
+        let due_count = SCHEDULE_HOURS
+            .iter()
+            .filter(|h| elapsed >= Span::hours(**h))
+            .count() as u32;
+        if due_count <= sent {
+            continue;
+        }
+        let thread = seat_threads.entry(seat.clone()).or_insert_with(|| {
+            let loc = layout::locate(&view, &seat.to_any()).ok()??;
+            let rec: SeatRecord = read_toml(&view, &loc.record_path).ok()??;
+            if rec.lifecycle == Lifecycle::Retired {
+                return None;
+            }
+            rec.channel.thread_id.map(ThreadRef)
+        });
+        let Some(thread) = thread.clone() else {
+            continue;
+        };
+        out.push(Due {
+            epoch: epoch.clone(),
+            op: row.op.clone(),
+            index: due_count - 1,
+            thread,
+            body: notice_body(&row),
+        });
     }
+    out
+}
 
+impl ReminderScheduler {
     /// One scheduler pass: send every due notice (Warn, op key `rem:<op>:<n>`) and record the count. A failed
     /// notify leaves the count alone so the next tick retries.
     pub async fn tick(&self) -> Vec<ReminderSent> {
+        let journal = self.journal.clone();
+        let store = self.store.clone();
+        let now = self.clock.now();
+        let Ok(dues) =
+            tokio::task::spawn_blocking(move || compute_due(&journal, &*store, now)).await
+        else {
+            return vec![];
+        };
         let mut sent = Vec::new();
-        for due in self.due(self.clock.now()) {
+        for due in dues {
             let key = OpKey(crate::threads::namespace::salt(
                 &due.epoch,
                 &format!("rem:{}:{}", due.op, due.index),

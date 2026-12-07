@@ -1,28 +1,22 @@
 //! The writer `Mutation` registered for every organizational kind: confirmation check, recompute,
 //! exact-effects staleness, then the kind's own mutation (spec §3.3).
 use super::hash::{plan_hash, same_effects};
+use super::helpers::reject;
 use super::kind::{KindRegistry, PlanCx, PlanError, make_plan};
 use super::store::PlanStore;
 use super::types::{PlanEffect, StoredPlan};
 use crate::journal::Journal;
 use crate::model::AnyId;
 use crate::ports::store::StoreError;
-use crate::writer::{Applied, Mutation, MutationCx, MutationError, Reject};
+use crate::writer::{Applied, Mutation, MutationCx, MutationError};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 pub struct OrgMutation {
     pub kinds: Arc<KindRegistry>,
     pub plans: Arc<PlanStore>,
+    pub journal: Arc<Journal>,
     pub instance: PathBuf,
-}
-
-fn reject(reason: &str, explanation: String) -> MutationError {
-    MutationError::Reject(Reject {
-        reason: reason.into(),
-        explanation,
-        current_revs: vec![],
-    })
 }
 
 /// `-`/`+` lines for the effects only one side has.
@@ -91,10 +85,7 @@ impl Mutation for OrgMutation {
         // 2b. a confirmed plan applies at most once: its id already names a committed op, or an id it
         // reserved already exists (a replacement of an applied plan carries the same reserved ids).
         // Runs before the recompute so no replacement plan is ever stored.
-        let journal = Journal::open(&Journal::path_in(&self.instance)).map_err(|e| {
-            MutationError::Store(StoreError::Io(std::io::Error::other(e.to_string())))
-        })?;
-        let prior = journal.committed_op_for_plan(&plan_id).map_err(|e| {
+        let prior = self.journal.committed_op_for_plan(&plan_id).map_err(|e| {
             MutationError::Store(StoreError::Io(std::io::Error::other(e.to_string())))
         })?;
         if let Some(op) = prior {

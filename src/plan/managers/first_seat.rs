@@ -3,9 +3,7 @@
 //! calls `apply_assignment`; no path decides this itself. Paths: SeatCreate (hg-k4l.23), ApplicationApply and
 //! TemplateEdit additions (hg-k4l.24), SeatResurrect, TeamspaceResurrect and undo restore (hg-k4l.25).
 
-use super::{
-    GRAPH_NODE_MANAGER, graph_blob, graph_relied_on, node_manager_effect, set_node_manager,
-};
+use super::{GRAPH_NODE_MANAGER, graph_node_manager_effect, set_node_manager};
 use crate::model::SeatId;
 use crate::model::change::ReliedOn;
 use crate::model::common::Lifecycle;
@@ -37,13 +35,7 @@ pub fn assignment(
     if !qualifies(tree)? {
         return Ok(None);
     }
-    let effect = node_manager_effect(
-        &layout::graph_id(tree)?,
-        None,
-        Some(first),
-        &graph_blob(tree)?,
-    );
-    Ok(Some((effect, graph_relied_on(tree)?)))
+    Ok(Some(graph_node_manager_effect(tree, None, Some(first))?))
 }
 
 /// Apply side: write the plan's `graph.node_manager_seat` effect, if it has one, with `set_node_manager` (the
@@ -55,30 +47,20 @@ pub fn apply_assignment(
     let Some(e) = effects.iter().find(|e| e.kind == GRAPH_NODE_MANAGER) else {
         return Ok(());
     };
-    let to: Option<SeatId> = e
-        .detail
-        .get("to")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|err| MutationError::Bug(format!("{} {}: malformed to: {err}", e.kind, e.object)))?
-        .flatten();
-    set_node_manager(tree, to)?;
+    set_node_manager(tree, e.pointer_to()?)?;
     Ok(())
 }
 
 /// The plan assigns the role to `seat`: the path must create/resurrect it Active.
 pub fn forces_active(effects: &[PlanEffect], seat: &SeatId) -> bool {
-    effects.iter().any(|e| {
-        e.kind == GRAPH_NODE_MANAGER
-            && e.detail
-                .get("to")
-                .is_some_and(|to| to.as_str() == Some(seat.as_str()))
-    })
+    effects
+        .iter()
+        .any(|e| e.kind == GRAPH_NODE_MANAGER && e.pointer_target().as_ref() == Some(seat))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::graph_relied_on;
     use super::*;
     use crate::ports::store::Store;
     use crate::store::GitStore;

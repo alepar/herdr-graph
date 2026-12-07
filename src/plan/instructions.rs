@@ -3,7 +3,8 @@
 //! deletes the file and records an `InstructionsEdit` action whose compensation is
 //! `{file, before|before_b64, after|after_b64}` (full text, or base64 when the bytes are not UTF-8; key
 //! omitted when absent). Staleness is the generic `same_effects` check of `OrgMutation`.
-use super::core_kinds::{Acc, mm, parse_args, write_action};
+use super::grammar;
+use super::helpers::{Acc, mm, parse_args, write_action};
 use super::kind::{OrgKind, PlanBody, PlanCx, PlanError};
 use super::line_diff;
 use super::types::{Plan, PlanEffect, Reserved};
@@ -148,15 +149,11 @@ impl OrgKind for InstructionsKind {
         if action != "set" && action != "clear" {
             return Err(usage());
         }
-        let mut rest: Vec<String> = Vec::new();
-        let mut from: Option<String> = None;
-        let mut it = words[1..].iter();
-        while let Some(w) = it.next() {
-            if w == "--from" {
-                from = Some(it.next().ok_or_else(usage)?.clone());
-            } else {
-                rest.push(w.clone());
-            }
+        let tail = &words[1..];
+        let rest = grammar::positionals(tail);
+        let from = grammar::flag(tail, "--from");
+        if from.is_none() && grammar::has(tail, "--from") {
+            return Err(usage());
         }
         let r = source::parse_words(&rest, true).map_err(ie)?;
         let file = r
@@ -289,10 +286,7 @@ impl OrgKind for InstructionsKind {
     ) -> Result<Applied, MutationError> {
         let a: Args = parse_args(args).map_err(mm)?;
         let res = resolve(&cx.tree, &a).map_err(mm)?;
-        let act: ActionId = plan
-            .reserved
-            .get("act")
-            .ok_or_else(|| MutationError::Bug("plan reserved no act id".into()))?;
+        let act: ActionId = plan.reserved.require("act")?;
         let before = cx.tree.read_file(&res.path)?;
         let after = a.after_bytes(res.path.as_str()).map_err(mm)?;
         match &after {

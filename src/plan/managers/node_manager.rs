@@ -1,22 +1,22 @@
 //! `NodeManagerSet` kind (hg-k4l.6): `node-manager set <seat>` assigns the node-manager role, or moves it from
 //! the current holder, rewriting every pointer that named the old one (spec §4.7, second bullet).
 use super::{
-    apply_pointer_effects, default_manager_effect, graph_blob, graph_relied_on,
-    node_manager_effect, seat_manager_effect,
+    apply_pointer_effects, default_manager_effect, graph_node_manager_effect, seat_manager_effect,
 };
 use crate::daemon::registry::CallerInfo;
-use crate::model::change::{ReliedOn, RequestKind, Version};
+use crate::model::change::RequestKind;
 use crate::model::common::Lifecycle;
 use crate::model::manager::Pointers;
 use crate::model::{AnyId, SeatId};
-use crate::plan::core_kinds::{SeatActivate, mm, parse_args, read_seat};
+use crate::plan::core_kinds::{SeatActivate, mm, parse_args, read_seat, rev_of};
 use crate::plan::grammar::{self, Scope, positional};
 use crate::plan::kind::{KindRegistry, OrgKind, PlanBody, PlanCx, PlanError};
-use crate::plan::types::{Plan, PlanEffect, Reserved};
+use crate::plan::types::{Plan, PlanEffect, Reserved, effect_kind};
 use crate::store::layout;
 use crate::writer::{Applied, MutationCx, MutationError};
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 pub(super) fn register(reg: &mut KindRegistry) {
@@ -32,13 +32,6 @@ struct NodeManagerSet;
 
 fn activate_args(target: &SeatId) -> serde_json::Value {
     json!({ "seat": target.to_string() })
-}
-
-fn rev(object: impl Into<AnyId>, rev: u64) -> ReliedOn {
-    ReliedOn {
-        object: object.into(),
-        version: Version::Rev(rev),
-    }
 }
 
 impl OrgKind for NodeManagerSet {
@@ -105,19 +98,15 @@ impl OrgKind for NodeManagerSet {
             }
             _ => {}
         }
-        relied_on.push(rev(target.clone(), t.rec.rev));
-        relied_on.push(graph_relied_on(tree)?);
-
-        effects.push(node_manager_effect(
-            &layout::graph_id(tree)?,
-            recorded.as_ref(),
-            Some(&target),
-            &graph_blob(tree)?,
-        ));
+        relied_on.push(rev_of(target.clone(), t.rec.rev));
+        let (nm_effect, nm_relied) =
+            graph_node_manager_effect(tree, recorded.as_ref(), Some(&target))?;
+        relied_on.push(nm_relied);
+        effects.push(nm_effect);
 
         let mut rewritten = |effect: PlanEffect, object: AnyId, record_rev: u64| {
             effects.push(effect);
-            relied_on.push(rev(object, record_rev));
+            relied_on.push(rev_of(object, record_rev));
         };
         if let Some(old) = &recorded {
             for (_, s) in layout::all_seats(tree)? {
@@ -154,12 +143,8 @@ impl OrgKind for NodeManagerSet {
             effects.push(seat_manager_effect(&target, Some(m), None));
         }
 
-        let mut seen = Vec::new();
-        relied_on.retain(|r| {
-            let new = !seen.contains(&r.object);
-            seen.push(r.object.clone());
-            new
-        });
+        let mut seen = BTreeSet::new();
+        relied_on.retain(|r| seen.insert(r.object.clone()));
         Ok(PlanBody {
             effects,
             relied_on,
@@ -179,7 +164,7 @@ impl OrgKind for NodeManagerSet {
         if plan
             .effects
             .iter()
-            .any(|e| e.kind == "seat.activate" && e.object == target.to_any())
+            .any(|e| e.kind == effect_kind::SEAT_ACTIVATE && e.object == target.to_any())
         {
             SeatActivate.mutate(cx, &activate_args(&target), plan)?;
         }

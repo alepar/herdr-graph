@@ -15,17 +15,17 @@ use crate::model::seat::SeatRecord;
 use crate::model::teamspace::TeamspaceRecord;
 use crate::model::template::Relationship;
 use crate::model::{ActionId, AnyId, AppId, IdKind};
-use crate::plan::core_kinds::{
-    Acc, absent, clone_slug_for, mm, new_clone_record, parse_args, read_seat, read_ts, rev_of,
-    write_action,
-};
 use crate::plan::grammar::positional;
+use crate::plan::helpers::{
+    Acc, activate_resurrected_seat, do_resurrect_seat, do_resurrect_teamspace, mm, parse_args,
+    read_seat, read_ts, reject, restore_commit, rev_of, write_action,
+};
 use crate::plan::kind::{OrgKind, PlanBody, PlanCx, PlanError};
 use crate::plan::managers::apply_pointer_effects;
 use crate::plan::types::{Plan, Reserved};
 use crate::store::layout;
-use crate::store::slug::unique_slug;
-use crate::writer::{Applied, MutationCx, MutationError, Reject};
+use crate::store::tree::TreeRead;
+use crate::writer::{Applied, MutationCx, MutationError};
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
@@ -47,14 +47,6 @@ struct UndoArgs {
 
 fn invalid(m: impl Into<String>) -> PlanError {
     PlanError::Invalid(m.into())
-}
-
-fn reject(reason: &str, explanation: String) -> MutationError {
-    MutationError::Reject(Reject {
-        reason: reason.into(),
-        explanation,
-        current_revs: vec![],
-    })
 }
 
 fn act_id(a: &UndoArgs) -> Result<ActionId, PlanError> {
@@ -115,6 +107,39 @@ fn comp_app(rec: &ActionRecord) -> Result<AppId, PlanError> {
         .ok_or_else(|| invalid(format!("action {} names no application", rec.id)))
 }
 
+type InverseFn = fn(&dyn TreeRead, &ActionRecord) -> Result<Inverse, PlanError>;
+
+/// Resolved dispatch target for an undoable `ActionRecord`, shared by `plan` and `mutate`.
+enum UndoRoute<'a> {
+    Restore,
+    Hydrate(AppId),
+    Inverse(&'a Arc<dyn OrgKind>, InverseFn),
+    Adopt,
+}
+
+impl<'a> UndoRoute<'a> {
+    fn resolve(kind: &'a UndoKind, orig: &ActionRecord) -> Result<Self, PlanError> {
+        match orig.kind {
+            ActionKind::ClosureCascade | ActionKind::Retire | ActionKind::ApplicationRetire => {
+                Ok(Self::Restore)
+            }
+            ActionKind::Hydrate => Ok(Self::Hydrate(comp_app(orig)?)),
+            ActionKind::TemplateEdit => Ok(Self::Inverse(&kind.template_edit, template_inverse)),
+            ActionKind::InstructionsEdit => {
+                Ok(Self::Inverse(&kind.instructions, instructions_inverse))
+            }
+            ActionKind::Adopt => Ok(Self::Adopt),
+            ActionKind::ThreadsReconnect
+            | ActionKind::Resurrect
+            | ActionKind::Undo
+            | ActionKind::Release => Err(invalid(format!(
+                "action {} is a {:?} and cannot be undone",
+                orig.id, orig.kind
+            ))),
+        }
+    }
+}
+
 impl OrgKind for UndoKind {
     fn kind(&self) -> RequestKind {
         RequestKind::Undo
@@ -142,12 +167,9 @@ impl OrgKind for UndoKind {
         let _act: ActionId = reserved.get_or_mint("act");
         let orig = target(cx.tree, &id)?;
         let pane = a.caller_pane.as_deref();
-        let mut body = match orig.kind {
-            ActionKind::ClosureCascade | ActionKind::Retire | ActionKind::ApplicationRetire => {
-                restore_preview(cx, &orig, pane, reserved)?
-            }
-            ActionKind::Hydrate => {
-                let app = comp_app(&orig)?;
+        let mut body = match UndoRoute::resolve(self, &orig)? {
+            UndoRoute::Restore => restore_preview(cx, &orig, reserved)?,
+            UndoRoute::Hydrate(app) => {
                 let rec = read_application(cx.tree, &app)?
                     .ok_or_else(|| invalid(format!("no application {app}")))?;
                 if rec.lifecycle == AppLifecycle::Retired {
@@ -159,30 +181,17 @@ impl OrgKind for UndoKind {
                 self.app_retire
                     .plan(cx, &json!({ "application": app.to_string() }), reserved)?
             }
-            ActionKind::TemplateEdit | ActionKind::InstructionsEdit => {
-                let (inverse, kind) = if orig.kind == ActionKind::TemplateEdit {
-                    (template_inverse(cx.tree, &orig)?, &self.template_edit)
-                } else {
-                    (instructions_inverse(cx.tree, &orig)?, &self.instructions)
-                };
-                match inverse {
-                    Inverse::Conflict(why) => PlanBody {
-                        effects: vec![],
-                        relied_on: vec![],
-                        warnings: vec![],
-                        repair_required: Some(why),
-                        summary: String::new(),
-                    },
-                    Inverse::Ready(args) => kind.plan(cx, &args, reserved)?,
-                }
-            }
-            ActionKind::Adopt => crate::plan::release::undo_plan(cx.tree, &orig, reserved)?,
-            ActionKind::ThreadsReconnect
-            | ActionKind::Resurrect
-            | ActionKind::Undo
-            | ActionKind::Release => {
-                unreachable!("{:?} is not undoable", orig.kind)
-            }
+            UndoRoute::Inverse(kind, compute) => match compute(cx.tree, &orig)? {
+                Inverse::Conflict(why) => PlanBody {
+                    effects: vec![],
+                    relied_on: vec![],
+                    warnings: vec![],
+                    repair_required: Some(why),
+                    summary: String::new(),
+                },
+                Inverse::Ready(args) => kind.plan(cx, &args, reserved)?,
+            },
+            UndoRoute::Adopt => crate::plan::release::undo_plan(cx.tree, &orig, reserved)?,
         };
         if matches!(orig.kind, ActionKind::Hydrate | ActionKind::TemplateEdit)
             && let Some(p) = pane
@@ -208,43 +217,21 @@ impl OrgKind for UndoKind {
         let a: UndoArgs = parse_args(args).map_err(mm)?;
         let id = act_id(&a).map_err(mm)?;
         let orig = target(&cx.tree, &id).map_err(mm)?;
-        let act: ActionId = plan
-            .reserved
-            .get("act")
-            .ok_or_else(|| MutationError::Bug("plan reserved no act id".into()))?;
-        match orig.kind {
-            ActionKind::ClosureCascade | ActionKind::Retire | ActionKind::ApplicationRetire => {
-                restore_mutate(cx, &orig, &act, plan)?;
-            }
-            ActionKind::Hydrate => {
-                let app = comp_app(&orig).map_err(mm)?;
+        let act: ActionId = plan.reserved.require("act")?;
+        match UndoRoute::resolve(self, &orig).map_err(mm)? {
+            UndoRoute::Restore => restore_mutate(cx, &orig, &act, plan)?,
+            UndoRoute::Hydrate(app) => {
                 self.app_retire
                     .mutate(cx, &json!({ "application": app.to_string() }), plan)?;
             }
-            ActionKind::TemplateEdit | ActionKind::InstructionsEdit => {
-                let (inverse, kind) = if orig.kind == ActionKind::TemplateEdit {
-                    (template_inverse(&cx.tree, &orig), &self.template_edit)
-                } else {
-                    (instructions_inverse(&cx.tree, &orig), &self.instructions)
-                };
-                match inverse.map_err(mm)? {
-                    Inverse::Conflict(why) => return Err(reject("repair_required", why)),
-                    Inverse::Ready(args) => {
-                        kind.mutate(cx, &args, plan)?;
-                    }
+            UndoRoute::Inverse(kind, compute) => match compute(&cx.tree, &orig).map_err(mm)? {
+                Inverse::Conflict(why) => return Err(reject("repair_required", why)),
+                Inverse::Ready(args) => {
+                    kind.mutate(cx, &args, plan)?;
                 }
-            }
-            ActionKind::Adopt => {
+            },
+            UndoRoute::Adopt => {
                 crate::plan::release::undo_mutate(cx, &orig, &act)?;
-            }
-            ActionKind::ThreadsReconnect
-            | ActionKind::Resurrect
-            | ActionKind::Undo
-            | ActionKind::Release => {
-                return Err(MutationError::Bug(format!(
-                    "{:?} is not undoable",
-                    orig.kind
-                )));
             }
         }
         finalize(cx, &orig, &act)?;
@@ -329,44 +316,19 @@ fn restore_mutate(
 
     for (ts_id, active) in &r.teamspaces {
         let ts = read_ts(&cx.tree, ts_id).map_err(mm)?;
-        let mut rec = ts.rec.clone();
-        rec.lifecycle = if *active {
-            Lifecycle::Active
-        } else {
-            Lifecycle::Dormant
-        };
-        rec.retired = None;
-        rec.runtime = absent();
-        cx.tree.put_record(ts.loc.record_path.clone(), &mut rec)?;
-        acc.changed(
-            ts_id.to_any(),
-            "retired",
-            if *active { "active" } else { "dormant" },
-        );
-        let taken = layout::taken_slugs(&cx.tree, &layout::teamspaces_root())?;
-        let live = layout::teamspace_dir(&unique_slug(&rec.name, ts_id.suffix6(), &taken));
-        cx.tree.move_dir(&ts.loc.folder, &live)?;
+        do_resurrect_teamspace(cx, &ts, *active, &mut acc)?;
     }
 
     let set = Some(r.set.clone());
     for (seat, active) in &r.seats {
-        crate::plan::core_kinds::do_resurrect_seat(cx, seat, *active, &set, &mut acc)?;
-        if !*active {
-            continue;
-        }
-        let f = read_seat(&cx.tree, seat).map_err(mm)?;
-        if f.ts.rec.lifecycle == Lifecycle::Dormant {
-            let mut t = f.ts.rec.clone();
-            t.lifecycle = Lifecycle::Active;
-            cx.tree.put_record(f.ts.loc.record_path.clone(), &mut t)?;
-        }
-        if let Some((_, cid)) = r.new_clones.iter().find(|(s, _)| s == seat) {
-            let slug = clone_slug_for(&cx.tree, &f.loc.folder, &f.rec.name, cid).map_err(mm)?;
-            let mut clone = new_clone_record(seat, &f.rec.name, cid.clone());
-            cx.tree.put_record(
-                layout::clone_record(&layout::clone_dir(&f.loc.folder, &slug)),
-                &mut clone,
-            )?;
+        do_resurrect_seat(cx, seat, *active, &set, &mut acc)?;
+        if *active {
+            let new_clone = r
+                .new_clones
+                .iter()
+                .find(|(s, _)| s == seat)
+                .map(|(_, c)| c.clone());
+            activate_resurrected_seat(cx, seat, new_clone)?;
         }
     }
 
@@ -378,13 +340,10 @@ fn restore_mutate(
     let (pointer_effects, _) = pointer_restores(&cx.tree, orig, &restored).map_err(mm)?;
     apply_pointer_effects(&mut cx.tree, &pointer_effects)?;
 
-    for c in &r.clones {
+    for c in &r.standalone_clones {
         let Some(rec) = read_clone(&cx.tree, c).map_err(mm)? else {
             continue;
         };
-        if r.seats.iter().any(|(s, _)| s == &rec.seat) {
-            continue;
-        }
         let loc = cx
             .tree
             .locate(&c.to_any())?
@@ -392,7 +351,7 @@ fn restore_mutate(
         let mut rec = rec;
         rec.lifecycle = CloneLifecycle::Active;
         rec.retired = None;
-        crate::plan::core_kinds::restore_commit(&mut rec, &cx.op);
+        restore_commit(&mut rec, &cx.op);
         cx.tree.put_record(loc.record_path, &mut rec)?;
         acc.changed(c.to_any(), "retired", "active");
         let f = read_seat(&cx.tree, &rec.seat).map_err(mm)?;

@@ -365,8 +365,10 @@ async fn every_kind_and_command_registered() {
         );
     }
 
-    let (_kinds, muts) =
-        mutation_registry(Arc::new(PlanStore::new(root.join(".graph-local/plans"))));
+    let (_kinds, muts) = mutation_registry(
+        Arc::new(PlanStore::new(root.join(".graph-local/plans"))),
+        Arc::new(Journal::open(&InstancePaths::new(&root).journal).unwrap()),
+    );
     let keys = muts.keys();
     let mut want: Vec<String> = ORG_KINDS.iter().map(|s| s.to_string()).collect();
     want.extend(
@@ -453,11 +455,12 @@ async fn startup_convergence_order() {
     // Simulate a crash mid-apply: a confirmed plan whose op was admitted and left `applying`.
     let store: Arc<dyn Store> = Arc::new(GitStore::open(&root).unwrap());
     let plans = Arc::new(PlanStore::new(paths.plans.clone()));
-    let (kinds, _) = mutation_registry(plans.clone());
+    let (kinds, _) = mutation_registry(plans.clone(), journal.clone());
     let deps = PlanDeps {
         kinds,
         plans,
         store,
+        journal: journal.clone(),
         writer: Arc::new(JournalOnly(journal.clone())),
         clock: Arc::new(ManualClock::new(chrono::Utc::now())),
         instance: root.clone(),

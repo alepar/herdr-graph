@@ -19,20 +19,16 @@ use super::{GRAPH_NODE_MANAGER, SEAT_MANAGER, TEAMSPACE_DEFAULT_MANAGER};
 use crate::model::manager::{PointerEdit, Pointers};
 use crate::model::{SeatId, TeamspaceId};
 use crate::plan::kind::PlanError;
-use crate::plan::types::PlanEffect;
+use crate::plan::types::{PlanEffect, effect_kind};
 use crate::store::tree::TreeRead;
 use std::collections::BTreeSet;
-
-const SEAT_CREATE: &str = "seat.create";
-const SEAT_RESURRECT: &str = "seat.resurrect";
-const SEAT_RETIRE: &str = "seat.retire";
 
 fn is_pointer_relevant(e: &PlanEffect) -> bool {
     matches!(
         e.kind.as_str(),
-        SEAT_CREATE
-            | SEAT_RESURRECT
-            | SEAT_RETIRE
+        effect_kind::SEAT_CREATE
+            | effect_kind::SEAT_RESURRECT
+            | effect_kind::SEAT_RETIRE
             | SEAT_MANAGER
             | TEAMSPACE_DEFAULT_MANAGER
             | GRAPH_NODE_MANAGER
@@ -72,7 +68,7 @@ pub fn refuse_cyclic_chains(tree: &dyn TreeRead, effects: &[PlanEffect]) -> Resu
     let mut teamspaces: BTreeSet<TeamspaceId> = BTreeSet::new();
     for e in effects {
         match e.kind.as_str() {
-            SEAT_CREATE => {
+            effect_kind::SEAT_CREATE => {
                 let seat = seat_of(e)?;
                 let name: String = detail(e, "name")?.ok_or_else(|| malformed(e, "name"))?;
                 let teamspace: TeamspaceId =
@@ -84,7 +80,7 @@ pub fn refuse_cyclic_chains(tree: &dyn TreeRead, effects: &[PlanEffect]) -> Resu
                 });
                 subjects.insert(seat);
             }
-            SEAT_RESURRECT => {
+            effect_kind::SEAT_RESURRECT => {
                 // Back to live with its recorded teamspace, name and explicit manager.
                 let seat = seat_of(e)?;
                 if let Some(s) = p.seats.get_mut(&seat) {
@@ -115,7 +111,7 @@ pub fn refuse_cyclic_chains(tree: &dyn TreeRead, effects: &[PlanEffect]) -> Resu
                 p.apply(&PointerEdit::NodeManager(detail(e, "to")?));
                 all_live = true;
             }
-            SEAT_RETIRE => p.apply(&PointerEdit::Retire(seat_of(e)?)),
+            effect_kind::SEAT_RETIRE => p.apply(&PointerEdit::Retire(seat_of(e)?)),
             _ => {}
         }
     }

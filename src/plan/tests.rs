@@ -105,8 +105,9 @@ fn fx_with_opt_out(opt_out: bool) -> Fx {
     super::kinds_extra::register_kinds(&mut kinds);
     let kinds = Arc::new(kinds);
     let plans = Arc::new(PlanStore::new(root.join(".graph-local/plans")));
+    let journal = Arc::new(Journal::open(&Journal::path_in(&root)).unwrap());
     let mut reg = MutationRegistry::default();
-    kinds.register_mutations(&mut reg, plans.clone());
+    kinds.register_mutations(&mut reg, plans.clone(), journal.clone());
     crate::threads::register_mutations(&mut reg);
     reg.register(
         super::managers::reparent::testing::SET_POINTER_KEY,
@@ -119,11 +120,10 @@ fn fx_with_opt_out(opt_out: bool) -> Fx {
     reg.register(TEST_POINTERS_KEY, Arc::new(TestPointers));
     reg.register(SET_POINTERS_KEY, Arc::new(SetPointers));
     let store = Arc::new(GitStore::open(&root).unwrap());
-    let journal = Arc::new(Journal::open(&Journal::path_in(&root)).unwrap());
     let clock = Arc::new(ManualClock::new(t0()));
     let w = WriterCore::new(
         store.clone(),
-        journal,
+        journal.clone(),
         Arc::new(reg),
         clock.clone(),
         WriterConfig::default(),
@@ -132,6 +132,7 @@ fn fx_with_opt_out(opt_out: bool) -> Fx {
         kinds,
         plans,
         store: store.clone(),
+        journal,
         writer: w.clone(),
         clock,
         instance: root.clone(),
@@ -494,9 +495,12 @@ fn register_mutations_registers_one_key_per_kind() {
     register_core_kinds(&mut kinds);
     let kinds = Arc::new(kinds);
     let mut reg = MutationRegistry::default();
+    let tmp = tempfile::tempdir().unwrap();
+    let journal = Arc::new(Journal::open(&tmp.path().join("journal.sqlite3")).unwrap());
     kinds.register_mutations(
         &mut reg,
         Arc::new(PlanStore::new("/nonexistent/.graph-local/plans".into())),
+        journal,
     );
     let keys = reg.keys();
     assert_eq!(keys.len(), kinds.kinds().len());
@@ -1458,6 +1462,7 @@ impl Fx {
             kinds: self.deps.kinds.clone(),
             plans: self.deps.plans.clone(),
             store: self.deps.store.clone(),
+            journal: self.deps.journal.clone(),
             writer: self.deps.writer.clone(),
             clock: self.deps.clock.clone(),
             instance: self.deps.instance.clone(),
@@ -1767,10 +1772,11 @@ fn retire_template_member_seat_adds_exclusion_to_each_application() {
     let mut kinds = KindRegistry::default();
     register_core_kinds(&mut kinds);
     let kinds = Arc::new(kinds);
-    kinds.register_mutations(&mut reg, fx.deps.plans.clone());
+    let journal = Arc::new(Journal::open(&Journal::path_in(&fx.root)).unwrap());
+    kinds.register_mutations(&mut reg, fx.deps.plans.clone(), journal.clone());
     let w = WriterCore::new(
         fx.store.clone(),
-        Arc::new(Journal::open(&Journal::path_in(&fx.root)).unwrap()),
+        journal,
         Arc::new(reg),
         Arc::new(ManualClock::new(t0() + chrono::Duration::minutes(5))),
         WriterConfig::default(),
@@ -3855,6 +3861,48 @@ fn seat_and_teamspace_resurrect_skip_a_purge_tombstone() {
     );
     let row = apply_plan(&fx, &sp);
     assert_eq!(row.state, OpState::Committed, "{:?}", row.rejection);
+    let t = find_clone(&fx, &only).expect("the tombstone stays");
+    assert!(t.is_tombstone());
+    assert_eq!(t.lifecycle, CloneLifecycle::Retired);
+}
+
+#[test]
+fn teamspace_resurrect_active_with_only_tombstone_creates_reserved_clone() {
+    let fx = fx();
+    alpha(&fx);
+    commit(
+        &fx,
+        "seat create live --teamspace alpha --active --harness shell",
+    );
+    let (_, rec) = seat(&fx, "live", None);
+    let only = clones_of(&fx, &rec.id).remove(0).1.id;
+    assign_seat(&fx, &only, "seat-42");
+    commit(&fx, "teamspace retire alpha");
+    commit(&fx, &format!("clone purge {only}"));
+    set_node_manager(&fx, None);
+    let (_, ts) = teamspace(&fx, "alpha");
+    let sp = plan(&fx, &format!("teamspace resurrect {}", ts.id));
+    assert_eq!(count(&sp, "clone.resurrect"), 0, "{:?}", kinds_of(&sp));
+    assert_eq!(count(&sp, "clone.add"), 1, "{:?}", kinds_of(&sp));
+    let planned_clone: crate::model::CloneId = sp.plan.reserved.get("clone:0").unwrap();
+    let add_eff = sp
+        .plan
+        .effects
+        .iter()
+        .find(|e| e.kind == "clone.add")
+        .unwrap();
+    assert_eq!(add_eff.object, planned_clone.to_any());
+
+    let row = apply_plan(&fx, &sp);
+    assert_eq!(row.state, OpState::Committed, "{:?}", row.rejection);
+
+    let clones = clones_of(&fx, &rec.id);
+    assert!(
+        clones
+            .iter()
+            .any(|(_, c)| c.id == planned_clone && c.lifecycle == CloneLifecycle::Active),
+        "mutate must create the reserved fresh clone {planned_clone}: {clones:?}"
+    );
     let t = find_clone(&fx, &only).expect("the tombstone stays");
     assert!(t.is_tombstone());
     assert_eq!(t.lifecycle, CloneLifecycle::Retired);

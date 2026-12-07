@@ -637,11 +637,12 @@ async fn production_discovery_reaches_real_threads_daemon() {
     };
     let store = Arc::new(herdr_graph::store::GitStore::open(&graph_root).unwrap());
     let plans = Arc::new(PlanStore::new(graph_root.join(".graph-local/plans")));
-    let (kinds, mutations) = herdr_graph::daemon::compose::mutation_registry(plans.clone());
     let journal = Arc::new(
         herdr_graph::journal::Journal::open(&herdr_graph::journal::Journal::path_in(&graph_root))
             .unwrap(),
     );
+    let (kinds, mutations) =
+        herdr_graph::daemon::compose::mutation_registry(plans.clone(), journal.clone());
     let clock = Arc::new(herdr_graph::ports::clock::SystemClock);
     let writer = herdr_graph::writer::WriterCore::new(
         store.clone(),
@@ -654,6 +655,7 @@ async fn production_discovery_reaches_real_threads_daemon() {
         kinds,
         plans: plans.clone(),
         store: store.clone(),
+        journal,
         writer: writer.clone(),
         clock,
         instance: graph_root.clone(),

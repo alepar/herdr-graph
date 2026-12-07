@@ -172,8 +172,9 @@ fn fx() -> Fx {
     crate::undo::register_kinds(&mut kinds);
     let kinds = Arc::new(kinds);
     let plans = Arc::new(PlanStore::new(root.join(".graph-local/plans")));
+    let journal = Arc::new(Journal::open(&Journal::path_in(&root)).unwrap());
     let mut reg = crate::writer::MutationRegistry::default();
-    kinds.register_mutations(&mut reg, plans.clone());
+    kinds.register_mutations(&mut reg, plans.clone(), journal.clone());
     crate::reconcile::register_mutations(&mut reg);
     register_mutations(&mut reg);
     crate::threads::register_mutations(&mut reg);
@@ -187,7 +188,6 @@ fn fx() -> Fx {
         Arc::new(crate::plan::managers::reparent::testing::SetPointer),
     );
     let store = Arc::new(GitStore::open(&root).unwrap());
-    let journal = Arc::new(Journal::open(&Journal::path_in(&root)).unwrap());
     let clock = Arc::new(ManualClock::new(t0()));
     let w = WriterCore::new(
         store.clone(),
@@ -204,6 +204,7 @@ fn fx() -> Fx {
         kinds,
         plans,
         store: store.clone(),
+        journal: journal.clone(),
         writer: w.clone(),
         clock: clock.clone(),
         instance: root.clone(),

@@ -183,13 +183,13 @@ fn fx_with(prepare: impl FnOnce(&Path)) -> Fx {
     crate::undo::register_kinds(&mut kinds);
     let kinds = Arc::new(kinds);
     let plans = Arc::new(PlanStore::new(root.join(".graph-local/plans")));
+    let journal = Arc::new(Journal::open(&Journal::path_in(&root)).unwrap());
     let mut reg = crate::writer::MutationRegistry::default();
-    kinds.register_mutations(&mut reg, plans.clone());
+    kinds.register_mutations(&mut reg, plans.clone(), journal.clone());
     reg.register("bookkeeping.test_clone", Arc::new(TestClone));
     reg.register("bookkeeping.test_put", Arc::new(TestPut));
     reg.register("bookkeeping.test_manager", Arc::new(TestManager));
     let store = Arc::new(GitStore::open(&root).unwrap());
-    let journal = Arc::new(Journal::open(&Journal::path_in(&root)).unwrap());
     let clock = Arc::new(ManualClock::new(t0()));
     let w = WriterCore::new(
         store.clone(),
@@ -202,6 +202,7 @@ fn fx_with(prepare: impl FnOnce(&Path)) -> Fx {
         kinds,
         plans,
         store: store.clone(),
+        journal: journal.clone(),
         writer: w.clone(),
         clock,
         instance: root.clone(),

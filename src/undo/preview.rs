@@ -9,13 +9,14 @@ use crate::model::clone::CloneRecord;
 use crate::model::common::{AppLifecycle, CloneLifecycle, Lifecycle, Retirement};
 use crate::model::manager::Pointers;
 use crate::model::seat::SeatRecord;
+use crate::model::teamspace::TeamspaceRecord;
 use crate::model::{AnyId, AppId, CloneId, IdKind, SeatId, TeamspaceId, TemplateId, Timestamp};
-use crate::plan::core_kinds::{open_clone_effects, read_seat, read_ts, rev_of};
+use crate::plan::helpers::{activation_effects, open_clone_effects, read_seat, read_ts, rev_of};
 use crate::plan::kind::{PlanBody, PlanCx, PlanError};
 use crate::plan::managers::first_seat;
 use crate::plan::managers::reparent::{REPARENTED_KEY, Rewrite};
 use crate::plan::managers::{default_manager_effect, seat_manager_effect};
-use crate::plan::types::{PlanEffect, Reserved};
+use crate::plan::types::{PlanEffect, Reserved, effect_kind};
 use crate::ports::threads::{KEYLESS_OBLIGATIONS_SETTLE_AFTER, KEYLESS_REVERSIBLE_FOR};
 use crate::store::instruction_source::{
     self as source, InstructionError, InstructionFile, InstructionTarget, ScopeKind,
@@ -28,7 +29,7 @@ use crate::templates::structure::read_record_by_id;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 pub const CLOSES_PANE_WARNING: &str =
     "this undo closes your pane; the op id is printed before it closes";
@@ -86,6 +87,8 @@ pub struct Restore {
     pub seats: Vec<(SeatId, bool)>,
     /// Every clone coming back (through its seat or on its own).
     pub clones: Vec<CloneId>,
+    /// Clones coming back on their own (without their owning seat in `seats`).
+    pub standalone_clones: Vec<CloneId>,
     pub app: Option<AppId>,
     /// `retired` ids this undo restores, for the seat-resurrection helper.
     pub set: BTreeSet<AnyId>,
@@ -98,42 +101,6 @@ pub struct Restore {
     pub assignment: Option<(PlanEffect, ReliedOn)>,
 }
 
-impl Restore {
-    /// Clones that get a runtime (a pane): those of seats that come back active.
-    pub fn runtime_clones(&self, tree: &dyn TreeRead) -> Result<Vec<CloneId>, PlanError> {
-        let mut out = Vec::new();
-        for (seat, active) in &self.seats {
-            if !*active {
-                continue;
-            }
-            let f = read_seat(tree, seat)?;
-            for (_, c) in &f.clones {
-                if self.clones.contains(&c.id) {
-                    out.push(c.id.clone());
-                }
-            }
-            out.extend(
-                self.new_clones
-                    .iter()
-                    .filter(|(s, _)| s == seat)
-                    .map(|(_, c)| c.clone()),
-            );
-        }
-        for c in &self.clones {
-            if out.contains(c) {
-                continue;
-            }
-            if let Some(rec) = read_clone(tree, c)?
-                && !self.seats.iter().any(|(s, _)| s == &rec.seat)
-                && read_seat(tree, &rec.seat)?.rec.lifecycle == Lifecycle::Active
-            {
-                out.push(c.clone());
-            }
-        }
-        Ok(out)
-    }
-}
-
 /// `listed` is the confirmed plan's effects at apply time: the first-seat decision is read from them (never
 /// re-decided); at plan time it is `None` and `first_seat::assignment` decides.
 pub fn compute_restore(
@@ -144,10 +111,42 @@ pub fn compute_restore(
 ) -> Result<Restore, PlanError> {
     let mut r = Restore::default();
     let mut standalone: Vec<CloneId> = Vec::new();
+    let has_clones = act.retired.iter().any(|id| id.kind() == IdKind::Clone);
+    let has_seats = act.retired.iter().any(|id| id.kind() == IdKind::Seat);
+    let has_ts = act.retired.iter().any(|id| id.kind() == IdKind::Teamspace);
+
+    let mut clones_by_id: HashMap<CloneId, CloneRecord> = HashMap::new();
+    let mut clones_by_seat: HashMap<SeatId, Vec<CloneRecord>> = HashMap::new();
+    if has_clones || has_seats {
+        for (_, c) in layout::all_clones(tree)? {
+            clones_by_seat
+                .entry(c.seat.clone())
+                .or_default()
+                .push(c.clone());
+            clones_by_id.insert(c.id.clone(), c);
+        }
+    }
+    let seats_by_id: HashMap<SeatId, SeatRecord> = if has_seats || has_clones {
+        layout::all_seats(tree)?
+            .into_iter()
+            .map(|(_, s)| (s.id.clone(), s))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    let ts_by_id: HashMap<TeamspaceId, TeamspaceRecord> = if has_ts || has_seats || has_clones {
+        layout::list_teamspaces(tree)?
+            .into_iter()
+            .map(|(_, t)| (t.id.clone(), t))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+
     // A purged clone's undo window has ended: refuse rather than restore the rest around it.
     for id in act.retired.iter().filter(|id| id.kind() == IdKind::Clone) {
         let c = CloneId::parse(id.as_str()).map_err(|e| invalid(e.to_string()))?;
-        if read_clone(tree, &c)?.is_none_or(|rec| rec.is_tombstone()) {
+        if clones_by_id.get(&c).is_none_or(|rec| rec.is_tombstone()) {
             return Err(invalid(format!(
                 "clone {c} was purged; its undo window has ended"
             )));
@@ -157,10 +156,10 @@ pub fn compute_restore(
         match id.kind() {
             IdKind::Teamspace => {
                 let ts_id = TeamspaceId::parse(id.as_str()).map_err(|e| invalid(e.to_string()))?;
-                match read_ts(tree, &ts_id) {
-                    Ok(ts)
-                        if ts.rec.lifecycle == Lifecycle::Retired
-                            && retired_by_act(&ts.rec.retired, act) =>
+                match ts_by_id.get(&ts_id) {
+                    Some(rec)
+                        if rec.lifecycle == Lifecycle::Retired
+                            && retired_by_act(&rec.retired, act) =>
                     {
                         r.teamspaces
                             .push((ts_id, before_state(act, id).as_deref() == Some("active")));
@@ -173,27 +172,31 @@ pub fn compute_restore(
             }
             IdKind::Seat => {
                 let seat_id = SeatId::parse(id.as_str()).map_err(|e| invalid(e.to_string()))?;
-                let Ok(f) = read_seat(tree, &seat_id) else {
+                let Some(rec) = seats_by_id.get(&seat_id) else {
                     r.warnings
                         .push(format!("seat {id} no longer exists; left alone"));
                     continue;
                 };
-                if f.rec.lifecycle != Lifecycle::Retired || !retired_by_act(&f.rec.retired, act) {
+                if rec.lifecycle != Lifecycle::Retired || !retired_by_act(&rec.retired, act) {
                     r.warnings.push(format!(
                         "seat {id} is no longer retired by this action; left alone"
                     ));
                     continue;
                 }
-                r.seats
-                    .push((seat_id, before_state(act, id).as_deref() == Some("active")));
+                r.seats.push((
+                    seat_id.clone(),
+                    before_state(act, id).as_deref() == Some("active"),
+                ));
                 r.set.insert(id.clone());
-                for (_, c) in &f.clones {
-                    if c.lifecycle == CloneLifecycle::Retired
-                        && retired_by_act(&c.retired, act)
-                        && act.retired.contains(&c.id.to_any())
-                    {
-                        r.clones.push(c.id.clone());
-                        r.set.insert(c.id.to_any());
+                if let Some(cs) = clones_by_seat.get(&seat_id) {
+                    for c in cs {
+                        if c.lifecycle == CloneLifecycle::Retired
+                            && retired_by_act(&c.retired, act)
+                            && act.retired.contains(&c.id.to_any())
+                        {
+                            r.clones.push(c.id.clone());
+                            r.set.insert(c.id.to_any());
+                        }
                     }
                 }
             }
@@ -224,7 +227,7 @@ pub fn compute_restore(
         if r.clones.contains(&c) {
             continue;
         }
-        let Some(rec) = read_clone(tree, &c)? else {
+        let Some(rec) = clones_by_id.get(&c) else {
             r.warnings
                 .push(format!("clone {c} no longer exists; left alone"));
             continue;
@@ -235,8 +238,10 @@ pub fn compute_restore(
             ));
             continue;
         }
-        let seat = read_seat(tree, &rec.seat)?;
-        if seat.rec.lifecycle == Lifecycle::Retired {
+        let seat = seats_by_id
+            .get(&rec.seat)
+            .ok_or_else(|| invalid(format!("no seat {}", rec.seat)))?;
+        if seat.lifecycle == Lifecycle::Retired {
             r.warnings.push(format!(
                 "clone {c} belongs to retired seat {}; left alone",
                 rec.seat
@@ -244,19 +249,23 @@ pub fn compute_restore(
             continue;
         }
         r.set.insert(c.to_any());
-        r.clones.push(c);
+        r.clones.push(c.clone());
+        r.standalone_clones.push(c);
     }
     // Seats whose teamspace stays retired cannot come back.
     for (seat, _) in &r.seats {
-        let f = read_seat(tree, seat)?;
-        if f.ts.rec.lifecycle == Lifecycle::Retired
-            && !r.teamspaces.iter().any(|(t, _)| t == &f.ts.rec.id)
-        {
+        let rec = seats_by_id
+            .get(seat)
+            .ok_or_else(|| invalid(format!("no seat {seat}")))?;
+        let ts = ts_by_id
+            .get(&rec.teamspace)
+            .ok_or_else(|| invalid(format!("no teamspace {}", rec.teamspace)))?;
+        if ts.lifecycle == Lifecycle::Retired && !r.teamspaces.iter().any(|(t, _)| t == &ts.id) {
             r.repair.get_or_insert_with(|| {
                 format!(
                     "seat {} ({}) belongs to teamspace {} ({}) which is retired; undo the action that retired the \
                      teamspace first",
-                    f.rec.name, f.rec.id, f.ts.rec.name, f.ts.rec.id
+                    rec.name, rec.id, ts.name, ts.id
                 )
             });
         }
@@ -274,8 +283,9 @@ pub fn compute_restore(
             if !active {
                 r.seats[0].1 = true;
             }
-            let ts = read_seat(tree, &first)?.ts.rec.id;
-            if let Some(t) = r.teamspaces.iter_mut().find(|(t, _)| t == &ts) {
+            if let Some(rec) = seats_by_id.get(&first)
+                && let Some(t) = r.teamspaces.iter_mut().find(|(t, _)| t == &rec.teamspace)
+            {
                 t.1 = true;
             }
         }
@@ -285,8 +295,9 @@ pub fn compute_restore(
         if !active {
             continue;
         }
-        let f = read_seat(tree, &seat)?;
-        let has_clone = f.clones.iter().any(|(_, c)| r.clones.contains(&c.id));
+        let has_clone = clones_by_seat
+            .get(&seat)
+            .is_some_and(|cs| cs.iter().any(|c| r.clones.contains(&c.id)));
         if !has_clone {
             let id: CloneId = reserved.get_or_mint(&format!("clone:{seat}"));
             r.new_clones.push((seat, id));
@@ -308,6 +319,9 @@ pub fn closes_caller(
     caller_pane: &str,
     effects: &[PlanEffect],
 ) -> Result<Option<String>, PlanError> {
+    if !effects.iter().any(PlanEffect::is_retire_or_close) {
+        return Ok(None);
+    }
     for (_, c) in layout::all_clones(tree)? {
         let bound_here = c
             .runtime
@@ -320,9 +334,14 @@ pub fn closes_caller(
         }
         let (clone, seat) = (c.id.to_any(), c.seat.to_any());
         let closes = effects.iter().any(|e| {
-            (matches!(e.kind.as_str(), "clone.retire" | "runtime.close_pane") && e.object == clone)
-                || (matches!(e.kind.as_str(), "seat.retire" | "runtime.close_tab")
-                    && e.object == seat)
+            (matches!(
+                e.kind.as_str(),
+                effect_kind::CLONE_RETIRE | effect_kind::RUNTIME_CLOSE_PANE
+            ) && e.object == clone)
+                || (matches!(
+                    e.kind.as_str(),
+                    effect_kind::SEAT_RETIRE | effect_kind::RUNTIME_CLOSE_TAB
+                ) && e.object == seat)
         });
         if closes {
             return Ok(Some(CLOSES_PANE_WARNING.to_owned()));
@@ -335,7 +354,6 @@ pub fn closes_caller(
 pub fn restore_preview(
     cx: &PlanCx<'_>,
     act: &ActionRecord,
-    caller_pane: Option<&str>,
     reserved: &mut Reserved,
 ) -> Result<PlanBody, PlanError> {
     let tree = cx.tree;
@@ -368,10 +386,11 @@ pub fn restore_preview(
         let f = read_seat(tree, seat)?;
         relied_on.push(rev_of(seat.clone(), f.rec.rev));
         effects.push(PlanEffect::new(
-            "seat.resurrect",
+            effect_kind::SEAT_RESURRECT,
             seat.clone(),
             json!({ "name": f.rec.name, "to": if *active { "active" } else { "dormant" } }),
         ));
+        let mut own_revived = Vec::new();
         for (_, c) in &f.clones {
             if r.clones.contains(&c.id) {
                 warnings.extend(seat_window_note(c, cx.now));
@@ -380,56 +399,35 @@ pub fn restore_preview(
                     c.id.clone(),
                     json!({ "seat": seat, "name": c.name }),
                 ));
+                own_revived.push(c.id.clone());
             }
-        }
-        for (_, c) in r.new_clones.iter().filter(|(s, _)| s == seat) {
-            effects.push(PlanEffect::new(
-                "clone.add",
-                c.clone(),
-                json!({ "seat": seat, "name": f.rec.name }),
-            ));
         }
         if *active {
-            if f.ts.rec.lifecycle == Lifecycle::Dormant
+            let mut as_active = f.rec.clone();
+            as_active.lifecycle = Lifecycle::Active;
+            let cfg = crate::model::effective::resolve_in(tree, &as_active)?;
+            let activate_ts = f.ts.rec.lifecycle == Lifecycle::Dormant
                 && !r.teamspaces.iter().any(|(t, _)| t == &f.ts.rec.id)
-                && activated.insert(f.ts.rec.id.clone())
-            {
-                effects.push(
-                    PlanEffect::new(
-                        "teamspace.activate",
-                        f.ts.rec.id.clone(),
-                        json!({ "name": f.ts.rec.name }),
-                    )
-                    .induced(),
-                );
-            }
-            effects.push(PlanEffect::new(
-                "runtime.open_tab",
-                seat.clone(),
-                json!({ "name": f.rec.name }),
-            ));
-            let own: Vec<CloneId> = f
-                .clones
+                && activated.insert(f.ts.rec.id.clone());
+            let new_clone = r
+                .new_clones
                 .iter()
-                .filter(|(_, c)| r.clones.contains(&c.id))
-                .map(|(_, c)| c.id.clone())
-                .chain(
-                    r.new_clones
-                        .iter()
-                        .filter(|(s, _)| s == seat)
-                        .map(|(_, c)| c.clone()),
-                )
-                .collect();
-            runtime_effects(tree, &f.rec, &own, &mut effects)?;
+                .find(|(s, _)| s == seat)
+                .map(|(_, c)| (c, None));
+            effects.extend(activation_effects(
+                &f.rec,
+                &f.ts.rec,
+                &cfg,
+                &own_revived,
+                new_clone,
+                activate_ts,
+            ));
         }
     }
-    for c in &r.clones {
+    for c in &r.standalone_clones {
         let Some(rec) = read_clone(tree, c)? else {
             continue;
         };
-        if r.seats.iter().any(|(s, _)| s == &rec.seat) {
-            continue;
-        }
         warnings.extend(seat_window_note(&rec, cx.now));
         relied_on.push(rev_of(c.clone(), rec.rev));
         effects.push(PlanEffect::new(
@@ -458,11 +456,6 @@ pub fn restore_preview(
     if let Some((effect, graph)) = &r.assignment {
         effects.push(effect.clone());
         relied_on.push(graph.clone());
-    }
-    if let Some(pane) = caller_pane
-        && let Some(w) = closes_caller(tree, pane, &effects)?
-    {
-        warnings.push(w);
     }
     Ok(PlanBody {
         effects,
@@ -809,30 +802,27 @@ pub fn template_inverse(tree: &dyn TreeRead, act: &ActionRecord) -> Result<Inver
         .into_iter()
         .map(|c| c.path)
         .collect();
-    let later: Vec<ActionRecord> = layout::list_actions(tree)?
-        .into_iter()
-        .map(|(_, a)| a)
-        .filter(|a| {
-            a.kind == ActionKind::TemplateEdit
-                && a.id != act.id
-                && (a.at, &a.id) > (act.at, &act.id)
-                && comp_str(a, "template") == Some(tpl.as_str())
-        })
-        .collect();
-    for c in &changes {
-        if !drift.iter().any(|d| related(&c.path, d)) {
-            continue;
-        }
-        let by = later.iter().find(|a| {
-            a.compensation
-                .get("changed_fields")
-                .and_then(|v| v.as_array())
-                .is_some_and(|f| {
-                    f.iter()
-                        .filter_map(|x| x.as_str())
-                        .any(|p| related(p, &c.path))
-                })
-        });
+    if let Some(c) = changes
+        .iter()
+        .find(|c| drift.iter().any(|d| related(&c.path, d)))
+    {
+        let by = layout::list_actions(tree)?
+            .into_iter()
+            .map(|(_, a)| a)
+            .find(|a| {
+                a.kind == ActionKind::TemplateEdit
+                    && a.id != act.id
+                    && (a.at, &a.id) > (act.at, &act.id)
+                    && comp_str(a, "template") == Some(tpl.as_str())
+                    && a.compensation
+                        .get("changed_fields")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|f| {
+                            f.iter()
+                                .filter_map(|x| x.as_str())
+                                .any(|p| related(p, &c.path))
+                        })
+            });
         return Ok(Inverse::Conflict(match by {
             Some(a) => {
                 format!(
@@ -843,26 +833,30 @@ pub fn template_inverse(tree: &dyn TreeRead, act: &ActionRecord) -> Result<Inver
             None => format!("template field {} has changed since this edit", c.path),
         }));
     }
-    for c in &changes {
-        let Some((member, field)) = override_of(&c.path) else {
-            continue;
-        };
-        for (_, seat) in layout::all_seats(tree)? {
-            let Some(tr) = &seat.template_ref else {
-                continue;
-            };
-            if seat.lifecycle == Lifecycle::Retired
-                || tr.template != tpl
-                || member.is_some_and(|m| m != tr.member.as_str())
-                || !override_set(&seat, field)
-            {
-                continue;
+    let override_checks: Vec<(&FieldChange, Option<&str>, &str)> = changes
+        .iter()
+        .filter_map(|c| override_of(&c.path).map(|(m, f)| (c, m, f)))
+        .collect();
+    if !override_checks.is_empty() {
+        let seats = layout::all_seats(tree)?;
+        for (c, member, field) in override_checks {
+            for (_, seat) in &seats {
+                let Some(tr) = &seat.template_ref else {
+                    continue;
+                };
+                if seat.lifecycle == Lifecycle::Retired
+                    || tr.template != tpl
+                    || member.is_some_and(|m| m != tr.member.as_str())
+                    || !override_set(seat, field)
+                {
+                    continue;
+                }
+                return Ok(Inverse::Conflict(format!(
+                    "seat {} ({}) overrides {field}, which this edit changed ({}); the override would make the \
+                     restored value ambiguous",
+                    seat.name, seat.id, c.path
+                )));
             }
-            return Ok(Inverse::Conflict(format!(
-                "seat {} ({}) overrides {field}, which this edit changed ({}); the override would make the \
-                 restored value ambiguous",
-                seat.name, seat.id, c.path
-            )));
         }
     }
     // Only instruction fields actually changed by this action become writes in the inverse.

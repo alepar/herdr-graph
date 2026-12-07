@@ -161,7 +161,10 @@ pub fn production_ports(ctx: &DaemonCtx, inputs: DiscoveryInputs) -> ThreadsPort
 
 /// Every organizational and internal mutation, registered once. Returns the kind registry (shared with the
 /// plan, undo and bootstrap commands) next to the writer's mutation registry.
-pub fn mutation_registry(plans: Arc<PlanStore>) -> (Arc<KindRegistry>, MutationRegistry) {
+pub fn mutation_registry(
+    plans: Arc<PlanStore>,
+    journal: Arc<crate::journal::Journal>,
+) -> (Arc<KindRegistry>, MutationRegistry) {
     let mut kinds = KindRegistry::default();
     crate::plan::core_kinds::register_core_kinds(&mut kinds);
     crate::templates::register_kinds(&mut kinds);
@@ -170,7 +173,7 @@ pub fn mutation_registry(plans: Arc<PlanStore>) -> (Arc<KindRegistry>, MutationR
     let kinds = Arc::new(kinds);
 
     let mut muts = MutationRegistry::default();
-    kinds.register_mutations(&mut muts, plans);
+    kinds.register_mutations(&mut muts, plans, journal);
     crate::reconcile::bookkeeping::register_mutations(&mut muts);
     crate::observe::register_mutations(&mut muts);
     crate::threads::register_mutations(&mut muts);
@@ -241,7 +244,7 @@ pub async fn compose_with(
 
     // 2. Registries.
     let plans = Arc::new(PlanStore::new(paths.plans.clone()));
-    let (kinds, muts) = mutation_registry(plans.clone());
+    let (kinds, muts) = mutation_registry(plans.clone(), journal.clone());
     let writer = WriterCore::new(
         git.clone(),
         journal.clone(),
@@ -419,6 +422,7 @@ fn register_commands(reg: &mut Registry, d: &CommandDeps<'_>) {
         kinds: d.kinds.clone(),
         plans: d.plans.clone(),
         store: d.store.clone(),
+        journal: d.journal.clone(),
         writer: d.writer.clone(),
         clock: d.clock.clone(),
         instance: d.instance.to_path_buf(),
@@ -439,18 +443,7 @@ fn register_commands(reg: &mut Registry, d: &CommandDeps<'_>) {
             clock: d.clock.clone(),
         },
     );
-    crate::undo::register_commands(
-        reg,
-        crate::undo::UndoDeps {
-            store: d.store.clone(),
-            kinds: d.kinds.clone(),
-            plans: d.plans.clone(),
-            writer: d.writer.clone(),
-            clock: d.clock.clone(),
-            instance: d.instance.to_path_buf(),
-            herdr: d.herdr.clone(),
-        },
-    );
+    crate::undo::register_commands(reg, plan_deps());
     crate::threads::register_commands(reg, d.store.clone());
     crate::bootstrap::register_commands(
         reg,
