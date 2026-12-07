@@ -2,19 +2,20 @@
 //! creates, stamps, renames, closes, agent starts and session replacement (spec §4.2, §4.4, §4.5).
 use super::ReconcilerConfig;
 use super::bookkeeping::{admit_binding, admit_runtime};
-use super::desired::{DesiredPane, DesiredRuntime};
+use super::desired::{DesiredPane, DesiredRuntime, LaunchShape};
 use super::executor::{DiffCx, EffectExecutor, EffectSource, ExecCx, ExecOutcome, PlannedEffect};
 use super::planner::{
-    LiveIndex, LiveRef, Surplus, TOKEN_KEY, delete_live_ref, incarnation_changed_at,
-    launch_env_key, launched_before, launched_key, live_ref, plan_effects, restore_mark_failed_key,
-    restore_mark_failures, resumed_key, seat_unresolved_in, set_live_ref, token_of,
+    LiveIndex, LivePane, LiveRef, RestoreMarkFailure, Surplus, TOKEN_KEY, delete_live_ref,
+    incarnation_changed_at, launch_env_key, launched_before, launched_key, launched_shape,
+    plan_effects, restore_mark_failed_key, restore_mark_failures, resumed_key, seat_unresolved_in,
+    set_live_ref, token_of,
 };
 use super::session::{self, Relaunch, advance_replacement, start_outcome, transient_or_failed};
 use crate::journal::Journal;
 use crate::model::clone::SeatIntent;
 use crate::model::common::{Availability, Binding, CommitId, HerdrPaneId};
 use crate::model::effect::{EffectKind, EffectRecord, EffectStatus};
-use crate::model::harness::{Harness, profile};
+use crate::model::harness::profile;
 use crate::model::launch::{agent_env, graph_token, nonce_label};
 use crate::model::{AnyId, CloneId, SeatId, TeamspaceId};
 use crate::ports::herdr::{
@@ -100,6 +101,56 @@ impl EffectSource for HerdrSource {
     }
 }
 
+#[derive(Clone, Copy)]
+enum HerdrKind {
+    CreateWorkspace,
+    CreateTab,
+    SplitPane,
+    StampToken,
+    StartAgent,
+    RenameWorkspace,
+    RenameTab,
+    RenamePane,
+    CloseWorkspace,
+    ClosePane,
+    CloseTab,
+    CloseDuplicate,
+    ReplaceSession,
+    RelaunchOccupant,
+}
+
+impl HerdrKind {
+    fn from_effect(kind: &EffectKind) -> Option<Self> {
+        match kind {
+            EffectKind::CreateWorkspace => Some(Self::CreateWorkspace),
+            EffectKind::CreateTab => Some(Self::CreateTab),
+            EffectKind::SplitPane => Some(Self::SplitPane),
+            EffectKind::StampToken => Some(Self::StampToken),
+            EffectKind::StartAgent => Some(Self::StartAgent),
+            EffectKind::RenameWorkspace => Some(Self::RenameWorkspace),
+            EffectKind::RenameTab => Some(Self::RenameTab),
+            EffectKind::RenamePane => Some(Self::RenamePane),
+            EffectKind::CloseWorkspace => Some(Self::CloseWorkspace),
+            EffectKind::ClosePane => Some(Self::ClosePane),
+            EffectKind::CloseTab => Some(Self::CloseTab),
+            EffectKind::CloseDuplicate => Some(Self::CloseDuplicate),
+            EffectKind::ReplaceSession => Some(Self::ReplaceSession),
+            EffectKind::RelaunchOccupant => Some(Self::RelaunchOccupant),
+            EffectKind::EnsureThread
+            | EffectKind::Invite
+            | EffectKind::ReleaseRequirement
+            | EffectKind::Notify
+            | EffectKind::SetTopic
+            | EffectKind::DeliverRequest
+            | EffectKind::Custom(_) => None,
+        }
+    }
+}
+
+pub(crate) fn is_herdr_effect(kind: &EffectKind) -> bool {
+    HerdrKind::from_effect(kind).is_some()
+}
+
 pub struct HerdrExecutor {
     pub journal: Arc<Journal>,
     pub cfg: ReconcilerConfig,
@@ -146,15 +197,14 @@ impl HerdrExecutor {
         self.cache.get(cx.tree, cx.head, &self.cfg.instance)
     }
 
-    fn launched(&self, clone: &CloneId) -> Option<serde_json::Value> {
-        let raw = self.journal.meta_get(&launched_key(clone)).ok().flatten()?;
-        serde_json::from_str(&raw).ok()
+    fn launched(&self, clone: &CloneId) -> Option<LaunchShape> {
+        launched_shape(&self.journal, clone)
     }
 
     fn record_launch(&self, p: &DesiredPane) {
-        let _ = self
-            .journal
-            .meta_set(&launched_key(&p.clone), &p.launch_shape().to_string());
+        if let Ok(raw) = serde_json::to_string(&p.launch_shape()) {
+            let _ = self.journal.meta_set(&launched_key(&p.clone), &raw);
+        }
     }
 
     /// The variable names the start exported into `pane`'s shell, so a check-in that lacks them can be named
@@ -197,34 +247,34 @@ impl HerdrExecutor {
 
     /// Is `e` still implied by the committed state? (Fence, spec §4.4.)
     fn implied(&self, d: &DesiredRuntime, e: &EffectRecord) -> bool {
-        match &e.kind {
-            EffectKind::CreateWorkspace => ts_of(e)
+        let Some(kind) = HerdrKind::from_effect(&e.kind) else {
+            return false;
+        };
+        match kind {
+            HerdrKind::CreateWorkspace => ts_of(e)
                 .and_then(|t| d.workspace(&t))
                 .is_some_and(|w| !w.is_unknown() || d.restoring_teamspace(&w.ts)),
-            EffectKind::RenameWorkspace => ts_of(e).and_then(|t| d.workspace(&t)).is_some(),
-            EffectKind::CreateTab => seat_of(e)
+            HerdrKind::RenameWorkspace => ts_of(e).and_then(|t| d.workspace(&t)).is_some(),
+            HerdrKind::CreateTab => seat_of(e)
                 .and_then(|s| d.tab(&s))
                 // Spec §4.9 Reopening: `moved_out` never gates the node manager's tab recreation.
                 .is_some_and(|t| {
                     (!t.moved_out || d.node_manager.as_ref() == Some(&t.seat))
                         && (!t.is_unknown() || d.restoring_seat(&t.seat))
                 }),
-            EffectKind::RenameTab => seat_of(e).and_then(|s| d.tab(&s)).is_some(),
-            EffectKind::StampToken => match e.object.kind() {
+            HerdrKind::RenameTab => seat_of(e).and_then(|s| d.tab(&s)).is_some(),
+            HerdrKind::StampToken => match e.object.kind() {
                 crate::model::IdKind::Teamspace => ts_of(e).and_then(|t| d.workspace(&t)).is_some(),
                 _ => clone_of(e).and_then(|c| d.pane(&c)).is_some(),
             },
-            EffectKind::SplitPane => clone_of(e)
+            HerdrKind::SplitPane => clone_of(e)
                 .and_then(|c| d.pane(&c))
                 .is_some_and(|p| !p.is_unknown()),
-            EffectKind::RenamePane => clone_of(e).and_then(|c| d.pane(&c)).is_some(),
-            EffectKind::StartAgent => clone_of(e)
+            HerdrKind::RenamePane => clone_of(e).and_then(|c| d.pane(&c)).is_some(),
+            HerdrKind::StartAgent | HerdrKind::RelaunchOccupant => clone_of(e)
                 .and_then(|c| d.pane(&c))
                 .is_some_and(|p| p.occupant.is_none()),
-            EffectKind::RelaunchOccupant => clone_of(e)
-                .and_then(|c| d.pane(&c))
-                .is_some_and(|p| p.occupant.is_none()),
-            EffectKind::ReplaceSession => clone_of(e)
+            HerdrKind::ReplaceSession => clone_of(e)
                 .and_then(|c| d.pane(&c).map(|p| (c, p)))
                 .is_some_and(|(c, p)| {
                     // A replacement that has begun is finished even though the observer already recorded the old
@@ -234,10 +284,10 @@ impl HerdrExecutor {
                         || session::has_state(&self.journal, &e.id))
                         && self.launched(&c).is_some_and(|l| l != p.launch_shape())
                 }),
-            EffectKind::ClosePane => clone_of(e).is_some_and(|c| d.pane(&c).is_none()),
-            EffectKind::CloseTab => seat_of(e).is_some_and(|s| d.tab(&s).is_none()),
-            EffectKind::CloseWorkspace => ts_of(e).is_some_and(|t| d.workspace(&t).is_none()),
-            _ => true,
+            HerdrKind::ClosePane => clone_of(e).is_some_and(|c| d.pane(&c).is_none()),
+            HerdrKind::CloseTab => seat_of(e).is_some_and(|s| d.tab(&s).is_none()),
+            HerdrKind::CloseWorkspace => ts_of(e).is_some_and(|t| d.workspace(&t).is_none()),
+            HerdrKind::CloseDuplicate => true,
         }
     }
 
@@ -245,6 +295,7 @@ impl HerdrExecutor {
         &self,
         cx: &ExecCx<'_>,
         d: &DesiredRuntime,
+        idx: &LiveIndex<'_>,
         e: &EffectRecord,
     ) -> ExecOutcome {
         let Some(ts) = ts_of(e) else {
@@ -253,7 +304,6 @@ impl HerdrExecutor {
         let Some(w) = d.workspace(&ts) else {
             return ExecOutcome::Obsolete;
         };
-        let idx = LiveIndex::new(cx.snapshot, d, &self.journal);
         let inc = cx.snapshot.incarnation.clone();
         if let Some(l) = idx.workspace(&ts) {
             set_live_ref(
@@ -317,6 +367,7 @@ impl HerdrExecutor {
         &self,
         cx: &ExecCx<'_>,
         d: &DesiredRuntime,
+        idx: &LiveIndex<'_>,
         e: &EffectRecord,
     ) -> ExecOutcome {
         let Some(seat) = seat_of(e) else {
@@ -325,7 +376,6 @@ impl HerdrExecutor {
         let Some(tab) = d.tab(&seat) else {
             return ExecOutcome::Obsolete;
         };
-        let idx = LiveIndex::new(cx.snapshot, d, &self.journal);
         let inc = cx.snapshot.incarnation.clone();
         let Some(ws) = idx.workspace(&tab.ts) else {
             return ExecOutcome::Transient("workspace is not present yet".into());
@@ -429,6 +479,7 @@ impl HerdrExecutor {
         &self,
         cx: &ExecCx<'_>,
         d: &DesiredRuntime,
+        idx: &LiveIndex<'_>,
         e: &EffectRecord,
     ) -> ExecOutcome {
         let Some(clone) = clone_of(e) else {
@@ -437,7 +488,6 @@ impl HerdrExecutor {
         let Some(p) = d.pane(&clone) else {
             return ExecOutcome::Obsolete;
         };
-        let idx = LiveIndex::new(cx.snapshot, d, &self.journal);
         let inc = cx.snapshot.incarnation.clone();
         if idx.pane(&clone).is_some() {
             return ExecOutcome::Done;
@@ -497,8 +547,13 @@ impl HerdrExecutor {
         }
     }
 
-    async fn stamp(&self, cx: &ExecCx<'_>, d: &DesiredRuntime, e: &EffectRecord) -> ExecOutcome {
-        let idx = LiveIndex::new(cx.snapshot, d, &self.journal);
+    async fn stamp(
+        &self,
+        cx: &ExecCx<'_>,
+        d: &DesiredRuntime,
+        idx: &LiveIndex<'_>,
+        e: &EffectRecord,
+    ) -> ExecOutcome {
         let inc = cx.snapshot.incarnation.clone();
         let token = graph_token(&e.object);
         if let Some(ts) = ts_of(e) {
@@ -542,11 +597,15 @@ impl HerdrExecutor {
             return transient_or_failed(err);
         }
         // Any other clone's live ref that still names this pane is stale now (the pane was adopted).
-        for c in d.clones.keys().filter(|c| **c != clone) {
-            if live_ref(&self.journal, &c.to_any())
-                .is_some_and(|l| l.pane.as_ref() == Some(&pane.id))
+        let own_any = clone.to_any();
+        for (obj, lr) in idx.live_refs() {
+            if obj != &own_any
+                && lr.pane.as_ref() == Some(&pane.id)
+                && CloneId::parse(obj.as_str())
+                    .ok()
+                    .is_some_and(|c| d.clones.contains_key(&c))
             {
-                delete_live_ref(&self.journal, &c.to_any());
+                delete_live_ref(&self.journal, obj);
             }
         }
         self.write_binding(
@@ -564,50 +623,34 @@ impl HerdrExecutor {
         ExecOutcome::Done
     }
 
-    async fn start(
+    async fn check_start_gates(
         &self,
         cx: &ExecCx<'_>,
-        d: &DesiredRuntime,
         e: &EffectRecord,
+        clone: &CloneId,
+        p: &DesiredPane,
+        lp: &LivePane<'_>,
         relaunch: bool,
-    ) -> ExecOutcome {
-        let Some(clone) = clone_of(e) else {
-            return ExecOutcome::Failed("start needs a clone".into());
-        };
-        let Some(p) = d.pane(&clone) else {
-            return ExecOutcome::Obsolete;
-        };
-        let prof = profile(p.harness);
-        let Some(kind) = prof.agent_kind else {
-            return ExecOutcome::Done;
-        };
-        let idx = LiveIndex::new(cx.snapshot, d, &self.journal);
-        // The resume driver launches into the clone's last bound pane, which a restart may have left unstamped.
-        let Some(lp) = idx.pane(&clone).or_else(|| idx.bound_pane(&clone)) else {
-            return ExecOutcome::Transient("pane is not present".into());
-        };
+        restart_owned: bool,
+    ) -> Option<ExecOutcome> {
         if relaunch && let Some(wait) = self.grace_remaining(cx) {
-            return ExecOutcome::DeferredUntil(
+            return Some(ExecOutcome::DeferredUntil(
                 cx.now + wait,
                 format!(
                     "{}s of relaunch grace left after the incarnation change",
                     wait.num_seconds().max(1)
                 ),
-            );
+            ));
         }
         if !relaunch
             && let Some(wait) = self.grace_remaining(cx)
             && let Some(wait) = keyless_start_gate(&self.journal, p, &lp.pane.id, wait)
         {
-            return ExecOutcome::DeferredUntil(
+            return Some(ExecOutcome::DeferredUntil(
                 cx.now + wait,
                 "keyless start waits for its seat to be placed or the grace to end".into(),
-            );
+            ));
         }
-        // A restart relaunch of a Restore launched before the incarnation change is an ordinary restart relaunch.
-        let restart_owned = relaunch
-            && incarnation_changed_at(&self.journal)
-                .is_some_and(|at| launched_before(&p.seat_intent, at));
         // §4.1 readiness: no agent on the pane and the foreground is the shell.
         if lp.pane.agent.is_some() {
             if e.status == EffectStatus::Unknown {
@@ -622,58 +665,110 @@ impl HerdrExecutor {
                     self.record_launch(p);
                 }
                 self.record_launch_env(
-                    &clone,
+                    clone,
                     &lp.pane.id,
-                    &agent_env(&clone, p.key_reservation.is_some()),
+                    &agent_env(clone, p.key_reservation.is_some()),
                 );
-                return ExecOutcome::Done;
+                return Some(ExecOutcome::Done);
             }
-            return ExecOutcome::NeedsRevision("agent already running on the pane".into());
+            return Some(ExecOutcome::NeedsRevision(
+                "agent already running on the pane".into(),
+            ));
         }
         match cx.herdr.process_info(&lp.pane.id).await {
-            Ok(pi) if pi.is_shell => {}
-            Ok(_) => return ExecOutcome::NeedsRevision("pane foreground is not the shell".into()),
-            Err(err) => return transient_or_failed(err),
+            Ok(pi) if pi.is_shell => None,
+            Ok(_) => Some(ExecOutcome::NeedsRevision(
+                "pane foreground is not the shell".into(),
+            )),
+            Err(err) => Some(transient_or_failed(err)),
         }
+    }
+
+    fn mark_restore_launched(
+        &self,
+        cx: &ExecCx<'_>,
+        e: &EffectRecord,
+        clone: &CloneId,
+        p: &DesiredPane,
+        restart_owned: bool,
+    ) -> Result<bool, ExecOutcome> {
         // A pending Restore launches once per epoch: the mark is admitted before the dispatch, and a clone whose
         // epoch is already marked (or acknowledged by no one) is never started here.
-        let mut restore_launch = false;
-        if !restart_owned
-            && let Some(SeatIntent::Restore {
-                epoch,
-                threads_done,
-                launched,
-                ..
-            }) = &p.seat_intent
-        {
-            // Stale: not acknowledged, already launched, or the intent moved to another epoch than this effect's.
-            if !*threads_done || launched.is_some() || *epoch != e.op {
-                return ExecOutcome::Obsolete;
-            }
-            let failed_key = restore_mark_failed_key(&clone);
-            if let Err(err) = admit_threads_seat(
-                cx.writer,
-                &clone,
-                &SeatTransition::MarkLaunched {
-                    epoch: epoch.clone(),
-                },
-            ) {
-                // The intent is unchanged: nothing launches, and the planner retries with a new identity.
-                let failures = restore_mark_failures(&self.journal, &clone, epoch) + 1;
-                let _ = self.journal.meta_set(
-                    &failed_key,
-                    &serde_json::json!({
-                        "epoch": epoch.to_string(),
-                        "error": err.to_string(),
-                        "failures": failures,
-                    })
-                    .to_string(),
-                );
-                return ExecOutcome::Failed(format!("restore launch mark: {err}"));
-            }
-            let _ = self.journal.meta_delete(&failed_key);
-            restore_launch = true;
+        if restart_owned {
+            return Ok(false);
         }
+        let Some(SeatIntent::Restore {
+            epoch,
+            threads_done,
+            launched,
+            ..
+        }) = &p.seat_intent
+        else {
+            return Ok(false);
+        };
+        // Stale: not acknowledged, already launched, or the intent moved to another epoch than this effect's.
+        if !*threads_done || launched.is_some() || *epoch != e.op {
+            return Err(ExecOutcome::Obsolete);
+        }
+        let failed_key = restore_mark_failed_key(clone);
+        if let Err(err) = admit_threads_seat(
+            cx.writer,
+            clone,
+            &SeatTransition::MarkLaunched {
+                epoch: epoch.clone(),
+            },
+        ) {
+            // The intent is unchanged: nothing launches, and the planner retries with a new identity.
+            let failure = RestoreMarkFailure {
+                epoch: epoch.clone(),
+                error: err.to_string(),
+                failures: restore_mark_failures(&self.journal, clone, epoch) + 1,
+            };
+            if let Ok(raw) = serde_json::to_string(&failure) {
+                let _ = self.journal.meta_set(&failed_key, &raw);
+            }
+            return Err(ExecOutcome::Failed(format!("restore launch mark: {err}")));
+        }
+        let _ = self.journal.meta_delete(&failed_key);
+        Ok(true)
+    }
+
+    async fn start(
+        &self,
+        cx: &ExecCx<'_>,
+        d: &DesiredRuntime,
+        idx: &LiveIndex<'_>,
+        e: &EffectRecord,
+        relaunch: bool,
+    ) -> ExecOutcome {
+        let Some(clone) = clone_of(e) else {
+            return ExecOutcome::Failed("start needs a clone".into());
+        };
+        let Some(p) = d.pane(&clone) else {
+            return ExecOutcome::Obsolete;
+        };
+        let prof = profile(p.harness);
+        let Some(kind) = prof.agent_kind else {
+            return ExecOutcome::Done;
+        };
+        // The resume driver launches into the clone's last bound pane, which a restart may have left unstamped.
+        let Some(lp) = idx.pane(&clone).or_else(|| idx.bound_pane(&clone)) else {
+            return ExecOutcome::Transient("pane is not present".into());
+        };
+        // A restart relaunch of a Restore launched before the incarnation change is an ordinary restart relaunch.
+        let restart_owned = relaunch
+            && incarnation_changed_at(&self.journal)
+                .is_some_and(|at| launched_before(&p.seat_intent, at));
+        if let Some(early) = self
+            .check_start_gates(cx, e, &clone, p, &lp, relaunch, restart_owned)
+            .await
+        {
+            return early;
+        }
+        let restore_launch = match self.mark_restore_launched(cx, e, &clone, p, restart_owned) {
+            Ok(v) => v,
+            Err(early) => return early,
+        };
         let args = prof.argv(p.model.as_deref(), p.resume.as_deref(), &p.args);
         let env = agent_env(&clone, p.key_reservation.is_some());
         let started = cx
@@ -752,30 +847,28 @@ impl HerdrExecutor {
 
     /// Time left of the 90 s grace after the last incarnation change (r2), if any.
     fn grace_remaining(&self, cx: &ExecCx<'_>) -> Option<chrono::Duration> {
-        let raw = self
-            .journal
-            .meta_get("incarnation:changed_at")
-            .ok()
-            .flatten()?;
-        let at = chrono::DateTime::parse_from_rfc3339(&raw).ok()?.to_utc();
+        let at = incarnation_changed_at(&self.journal)?;
         let until = at + chrono::Duration::from_std(self.cfg.relaunch_grace).ok()?;
         (cx.now < until).then(|| until - cx.now)
     }
 
-    async fn replace(&self, cx: &ExecCx<'_>, d: &DesiredRuntime, e: &EffectRecord) -> ExecOutcome {
+    async fn replace(
+        &self,
+        cx: &ExecCx<'_>,
+        d: &DesiredRuntime,
+        idx: &LiveIndex<'_>,
+        e: &EffectRecord,
+    ) -> ExecOutcome {
         let Some(clone) = clone_of(e) else {
             return ExecOutcome::Failed("replace_session needs a clone".into());
         };
         let Some(p) = d.pane(&clone) else {
             return ExecOutcome::Obsolete;
         };
-        let idx = LiveIndex::new(cx.snapshot, d, &self.journal);
         let Some(lp) = idx.pane(&clone) else {
             return ExecOutcome::Transient("pane is not present".into());
         };
-        let Some(from) = self.launched(&clone).and_then(|l| {
-            serde_json::from_value::<Harness>(l.get("harness").cloned().unwrap_or_default()).ok()
-        }) else {
+        let Some(from) = self.launched(&clone).map(|l| l.harness) else {
             return ExecOutcome::Obsolete;
         };
         let to_prof = profile(p.harness);
@@ -813,23 +906,7 @@ impl HerdrExecutor {
 #[async_trait::async_trait]
 impl EffectExecutor for HerdrExecutor {
     fn handles(&self, kind: &EffectKind) -> bool {
-        matches!(
-            kind,
-            EffectKind::CreateWorkspace
-                | EffectKind::CreateTab
-                | EffectKind::SplitPane
-                | EffectKind::StampToken
-                | EffectKind::StartAgent
-                | EffectKind::RenameWorkspace
-                | EffectKind::RenameTab
-                | EffectKind::RenamePane
-                | EffectKind::CloseWorkspace
-                | EffectKind::ClosePane
-                | EffectKind::CloseTab
-                | EffectKind::CloseDuplicate
-                | EffectKind::ReplaceSession
-                | EffectKind::RelaunchOccupant
-        )
+        HerdrKind::from_effect(kind).is_some()
     }
 
     fn is_implied(&self, cx: &ExecCx<'_>, e: &EffectRecord) -> bool {
@@ -840,6 +917,12 @@ impl EffectExecutor for HerdrExecutor {
     }
 
     async fn execute(&self, cx: &ExecCx<'_>, e: &EffectRecord) -> ExecOutcome {
+        let Some(kind) = HerdrKind::from_effect(&e.kind) else {
+            return ExecOutcome::Failed(format!(
+                "herdr executor does not handle {}",
+                e.kind.as_str()
+            ));
+        };
         let d = match self.desired(cx) {
             Ok(d) => d,
             Err(err) => {
@@ -850,15 +933,15 @@ impl EffectExecutor for HerdrExecutor {
             return ExecOutcome::Obsolete;
         }
         let idx = LiveIndex::new(cx.snapshot, &d, &self.journal);
-        match &e.kind {
-            EffectKind::CreateWorkspace => self.create_workspace(cx, &d, e).await,
-            EffectKind::CreateTab => self.create_tab(cx, &d, e).await,
-            EffectKind::SplitPane => self.split_pane(cx, &d, e).await,
-            EffectKind::StampToken => self.stamp(cx, &d, e).await,
-            EffectKind::StartAgent => self.start(cx, &d, e, false).await,
-            EffectKind::RelaunchOccupant => self.start(cx, &d, e, true).await,
-            EffectKind::ReplaceSession => self.replace(cx, &d, e).await,
-            EffectKind::RenameWorkspace => {
+        match kind {
+            HerdrKind::CreateWorkspace => self.create_workspace(cx, &d, &idx, e).await,
+            HerdrKind::CreateTab => self.create_tab(cx, &d, &idx, e).await,
+            HerdrKind::SplitPane => self.split_pane(cx, &d, &idx, e).await,
+            HerdrKind::StampToken => self.stamp(cx, &d, &idx, e).await,
+            HerdrKind::StartAgent => self.start(cx, &d, &idx, e, false).await,
+            HerdrKind::RelaunchOccupant => self.start(cx, &d, &idx, e, true).await,
+            HerdrKind::ReplaceSession => self.replace(cx, &d, &idx, e).await,
+            HerdrKind::RenameWorkspace => {
                 let Some(ts) = ts_of(e) else {
                     return ExecOutcome::Failed("needs a teamspace".into());
                 };
@@ -870,7 +953,7 @@ impl EffectExecutor for HerdrExecutor {
                 }
                 idempotent(cx.herdr.rename_workspace(&l.ws.id, &w.name).await)
             }
-            EffectKind::RenameTab => {
+            HerdrKind::RenameTab => {
                 let Some(seat) = seat_of(e) else {
                     return ExecOutcome::Failed("needs a seat".into());
                 };
@@ -882,7 +965,7 @@ impl EffectExecutor for HerdrExecutor {
                 }
                 idempotent(cx.herdr.rename_tab(&live.id, &t.name).await)
             }
-            EffectKind::RenamePane => {
+            HerdrKind::RenamePane => {
                 let Some(clone) = clone_of(e) else {
                     return ExecOutcome::Failed("needs a clone".into());
                 };
@@ -894,7 +977,7 @@ impl EffectExecutor for HerdrExecutor {
                 }
                 idempotent(cx.herdr.rename_pane(&lp.pane.id, &p.name).await)
             }
-            EffectKind::ClosePane => {
+            HerdrKind::ClosePane => {
                 let Some(clone) = clone_of(e) else {
                     return ExecOutcome::Done;
                 };
@@ -908,22 +991,19 @@ impl EffectExecutor for HerdrExecutor {
                 }
                 close_outcome(cx.herdr.close_pane(&lp.pane.id).await)
             }
-            EffectKind::CloseTab => {
+            HerdrKind::CloseTab => {
                 let Some((_, t)) = seat_of(e).and_then(|s| idx.tab_for_seat(&s)) else {
                     return ExecOutcome::Done;
                 };
                 close_outcome(cx.herdr.close_tab(&t.id).await)
             }
-            EffectKind::CloseWorkspace => {
+            HerdrKind::CloseWorkspace => {
                 let Some(l) = ts_of(e).and_then(|t| idx.workspace(&t)) else {
                     return ExecOutcome::Done;
                 };
                 close_outcome(cx.herdr.close_workspace(&l.ws.id).await)
             }
-            EffectKind::CloseDuplicate => self.close_duplicate(cx, &idx, e).await,
-            other => {
-                ExecOutcome::Failed(format!("herdr executor does not handle {}", other.as_str()))
-            }
+            HerdrKind::CloseDuplicate => self.close_duplicate(cx, &idx, e).await,
         }
     }
 }

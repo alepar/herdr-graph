@@ -1,6 +1,6 @@
 //! Desired-vs-live diff for the Herdr effect family (spec §4.4). Level-triggered and pure: the same
 //! committed state and snapshot always yield the same effect ids.
-use super::desired::{DesiredPane, DesiredRuntime, DesiredTab};
+use super::desired::{DesiredPane, DesiredRuntime, DesiredTab, DesiredWorkspace, LaunchShape};
 use super::executor::PlannedEffect;
 use crate::journal::Journal;
 use crate::model::Timestamp;
@@ -11,11 +11,12 @@ use crate::model::common::{
 use crate::model::effect::{
     ContainerKind, EffectKind, EffectRecord, EffectStatus, EndState, PredictedEnd,
 };
-use crate::model::launch::{nonce_label, parse_graph_token};
+use crate::model::launch::{nonce_label, parse_graph_token, parse_nonce_label};
 use crate::model::{AnyId, CloneId, EffectId, OpId, SeatId, TeamspaceId};
+use crate::observe::matcher::{PaneLoc, SnapshotIndex, bound_pane_claim, carries_other_token};
 use crate::ports::herdr::{HerdrSnapshot, PaneInfo, TabInfo, WorkspaceInfo};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Metadata key the graph token is stamped under.
 pub const TOKEN_KEY: &str = "hg";
@@ -76,16 +77,51 @@ pub fn restore_stuck_key(clone: &CloneId) -> String {
     format!("restore_stuck:{clone}")
 }
 
-/// Write `want` under `key`, or delete the key when None; only when the stored value differs.
-fn sync_meta(journal: &Journal, key: &str, want: Option<&str>) {
-    let have = journal.meta_get(key).ok().flatten();
-    if have.as_deref() == want {
-        return;
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreMarkFailure {
+    pub epoch: OpId,
+    pub error: String,
+    pub failures: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RebindRefusal {
+    pub incarnation: String,
+    pub reason: String,
+}
+
+pub struct IncarnationMeta;
+
+impl IncarnationMeta {
+    pub const LAST_KEY: &'static str = "incarnation:last";
+    pub const CHANGED_AT_KEY: &'static str = "incarnation:changed_at";
+
+    pub fn last(journal: &Journal) -> Option<Incarnation> {
+        let raw = journal.meta_get(Self::LAST_KEY).ok().flatten()?;
+        serde_json::from_str(&raw).ok()
     }
-    let _ = match want {
-        Some(v) => journal.meta_set(key, v),
-        None => journal.meta_delete(key),
-    };
+
+    pub fn set_last(journal: &Journal, inc: &Incarnation) {
+        if let Ok(raw) = serde_json::to_string(inc) {
+            let _ = journal.meta_set(Self::LAST_KEY, &raw);
+        }
+    }
+
+    pub fn changed_at(journal: &Journal) -> Option<Timestamp> {
+        let raw = journal.meta_get(Self::CHANGED_AT_KEY).ok().flatten()?;
+        chrono::DateTime::parse_from_rfc3339(&raw)
+            .ok()
+            .map(|t| t.to_utc())
+    }
+
+    pub fn set_changed_at(journal: &Journal, at: Timestamp) {
+        let _ = journal.meta_set(Self::CHANGED_AT_KEY, &at.to_rfc3339());
+    }
+}
+
+pub fn launched_shape(journal: &Journal, clone: &CloneId) -> Option<LaunchShape> {
+    let raw = journal.meta_get(&launched_key(clone)).ok().flatten()?;
+    serde_json::from_str(&raw).ok()
 }
 
 /// Mark failures recorded for the Restore of `epoch` on `clone`.
@@ -94,9 +130,9 @@ pub fn restore_mark_failures(journal: &Journal, clone: &CloneId, epoch: &OpId) -
         .meta_get(&restore_mark_failed_key(clone))
         .ok()
         .flatten()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .filter(|m| m["epoch"] == epoch.to_string())
-        .and_then(|m| m["failures"].as_u64())
+        .and_then(|raw| serde_json::from_str::<RestoreMarkFailure>(&raw).ok())
+        .filter(|m| &m.epoch == epoch)
+        .map(|m| m.failures)
         .unwrap_or(0)
 }
 
@@ -145,9 +181,8 @@ pub fn rebind_refused_in(
         .meta_get(&rebind_refused_key(clone))
         .ok()
         .flatten()?;
-    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    (v["incarnation"].as_str() == Some(changed_at.to_rfc3339().as_str()))
-        .then(|| v["reason"].as_str().unwrap_or_default().to_owned())
+    let v: RebindRefusal = serde_json::from_str(&raw).ok()?;
+    (v.incarnation == changed_at.to_rfc3339()).then_some(v.reason)
 }
 
 /// Whether `seat_unresolved:<clone>` names the incarnation that began at `changed_at`.
@@ -160,10 +195,7 @@ pub fn seat_unresolved_in(journal: &Journal, clone: &CloneId, changed_at: Timest
 }
 
 pub fn incarnation_changed_at(journal: &Journal) -> Option<Timestamp> {
-    let raw = journal.meta_get("incarnation:changed_at").ok().flatten()?;
-    chrono::DateTime::parse_from_rfc3339(&raw)
-        .ok()
-        .map(|t| t.to_utc())
+    IncarnationMeta::changed_at(journal)
 }
 
 pub struct LivePane<'a> {
@@ -221,8 +253,11 @@ impl Surplus<'_> {
 /// none), else the tab holding its token-matched panes.
 pub struct LiveIndex<'a> {
     pub snap: &'a HerdrSnapshot,
+    snap_idx: SnapshotIndex<'a>,
     desired: &'a DesiredRuntime,
     journal: &'a Journal,
+    live_refs: HashMap<AnyId, LiveRef>,
+    tab_owners: HashMap<HerdrTabId, SeatId>,
 }
 
 pub fn token_of(md: &BTreeMap<String, String>) -> Option<AnyId> {
@@ -231,32 +266,64 @@ pub fn token_of(md: &BTreeMap<String, String>) -> Option<AnyId> {
 
 impl<'a> LiveIndex<'a> {
     pub fn new(snap: &'a HerdrSnapshot, desired: &'a DesiredRuntime, journal: &'a Journal) -> Self {
+        let snap_idx = SnapshotIndex::new(snap);
+        let mut live_refs = HashMap::new();
+        for (k, v) in journal.meta_prefix("live:").unwrap_or_default() {
+            if let Some(id_str) = k.strip_prefix("live:")
+                && let Ok(id) = AnyId::parse(id_str)
+                && let Ok(lr) = serde_json::from_str::<LiveRef>(&v)
+            {
+                live_refs.insert(id, lr);
+            }
+        }
+        let mut tab_owners: HashMap<HerdrTabId, SeatId> = HashMap::new();
+        for (seat, d) in &desired.seats {
+            if let Some(b) = d.runtime.bound.as_ref()
+                && let Some(tab) = b.tab_id.as_ref()
+            {
+                tab_owners
+                    .entry(tab.clone())
+                    .or_insert_with(|| seat.clone());
+            }
+            if let Some(live) = live_refs.get(&seat.to_any())
+                && live.incarnation.same_server(&snap.incarnation)
+                && let Some(tab) = live.tab.as_ref()
+            {
+                tab_owners
+                    .entry(tab.clone())
+                    .or_insert_with(|| seat.clone());
+            }
+        }
         Self {
             snap,
+            snap_idx,
             desired,
             journal,
+            live_refs,
+            tab_owners,
         }
     }
 
+    pub(crate) fn live_refs(&self) -> &HashMap<AnyId, LiveRef> {
+        &self.live_refs
+    }
+
+    fn live_ref_for(&self, object: &AnyId) -> Option<&LiveRef> {
+        self.live_refs.get(object)
+    }
+
     fn ws_by_id(&self, id: &HerdrWorkspaceId) -> Option<&'a WorkspaceInfo> {
-        self.snap.workspaces.iter().find(|w| &w.id == id)
+        self.snap_idx.ws(id)
     }
     fn tab_by_id(&self, id: &HerdrTabId) -> Option<(&'a WorkspaceInfo, &'a TabInfo)> {
-        self.snap
-            .workspaces
-            .iter()
-            .find_map(|w| w.tabs.iter().find(|t| &t.id == id).map(|t| (w, t)))
+        self.snap_idx.tab(id)
     }
     fn pane_by_id(&self, id: &HerdrPaneId) -> Option<LivePane<'a>> {
-        self.snap.workspaces.iter().find_map(|w| {
-            w.tabs.iter().find_map(|t| {
-                t.panes.iter().find(|p| &p.id == id).map(|p| LivePane {
-                    ws: w,
-                    tab: t,
-                    pane: p,
-                    stamped: token_of(&p.metadata).is_some(),
-                })
-            })
+        self.snap_idx.pane(id).map(|loc: &PaneLoc<'a>| LivePane {
+            ws: loc.ws,
+            tab: loc.tab,
+            pane: loc.pane,
+            stamped: token_of(&loc.pane.metadata).is_some(),
         })
     }
 
@@ -328,11 +395,12 @@ impl<'a> LiveIndex<'a> {
         }
         // The workspace this server's own create made (Herdr never reuses an id within one server process). A
         // token on it is someone else's: ours would have matched above.
-        let live = live_ref(self.journal, &any)
+        let live = self
+            .live_ref_for(&any)
             .filter(|l| l.incarnation.same_server(&self.snap.incarnation));
         if let Some(ws) = live
-            .and_then(|l| l.workspace)
-            .and_then(|id| self.ws_by_id(&id))
+            .and_then(|l| l.workspace.as_ref())
+            .and_then(|id| self.ws_by_id(id))
             .filter(|w| token_of(&w.metadata).is_none())
         {
             return Some(LiveWorkspace { ws, stamped: false });
@@ -387,7 +455,6 @@ impl<'a> LiveIndex<'a> {
     pub fn pane(&self, clone: &CloneId) -> Option<LivePane<'a>> {
         let any = clone.to_any();
         let rec = self.desired.clones.get(clone);
-        let bound = rec.and_then(|c| c.runtime.bound.as_ref());
         let seated = rec.is_some_and(|c| c.threads_seat.is_some());
         if !seated {
             for w in &self.snap.workspaces {
@@ -407,18 +474,17 @@ impl<'a> LiveIndex<'a> {
                 }
             }
         }
-        if let Some(b) = bound
-            && (!seated || b.incarnation == self.snap.incarnation)
-            && let Some(id) = &b.pane_id
+        if let Some(rec) = rec
+            && let Some(id) = bound_pane_claim(rec, &self.snap.incarnation)
             && let Some(lp) = self.pane_by_id(id)
-            && (seated || self.carries_no_other_clone_token(lp.pane, clone))
+            && (seated || !carries_other_token(self.desired, &lp.pane.metadata, clone))
         {
             return Some(LivePane {
                 stamped: token_of(&lp.pane.metadata).as_ref() == Some(&any),
                 ..lp
             });
         }
-        let live = live_ref(self.journal, &any)?;
+        let live = self.live_ref_for(&any)?;
         if !live.incarnation.same_server(&self.snap.incarnation) {
             return None;
         }
@@ -432,18 +498,6 @@ impl<'a> LiveIndex<'a> {
             stamped: token_of(&lp.pane.metadata).as_ref() == Some(&any),
             ..lp
         })
-    }
-
-    /// The pane has no graph token, or carries `clone`'s own, or a retired clone's leftover (an undo adopted it).
-    fn carries_no_other_clone_token(&self, pane: &PaneInfo, clone: &CloneId) -> bool {
-        let Some(t) = token_of(&pane.metadata) else {
-            return true;
-        };
-        t == clone.to_any()
-            || CloneId::parse(t.as_str())
-                .ok()
-                .and_then(|c| self.desired.clones.get(&c))
-                .is_some_and(|r| r.lifecycle == CloneLifecycle::Retired)
     }
 
     /// An active desired clone other than `except` whose committed binding names this pane. Bindings only (no
@@ -463,20 +517,7 @@ impl<'a> LiveIndex<'a> {
 
     /// The seat whose committed binding (any incarnation) or journal live ref names this tab.
     pub fn tab_owner(&self, tab: &HerdrTabId) -> Option<SeatId> {
-        for (seat, d) in &self.desired.seats {
-            if let Some(b) = d.runtime.bound.as_ref()
-                && b.tab_id.as_ref() == Some(tab)
-            {
-                return Some(seat.clone());
-            }
-            if let Some(live) = live_ref(self.journal, &seat.to_any())
-                && live.incarnation.same_server(&self.snap.incarnation)
-                && live.tab.as_ref() == Some(tab)
-            {
-                return Some(seat.clone());
-            }
-        }
-        None
+        self.tab_owners.get(tab).cloned()
     }
 
     fn owned_by_other(&self, tab: &HerdrTabId, seat: &SeatId) -> bool {
@@ -502,7 +543,7 @@ impl<'a> LiveIndex<'a> {
                 return None;
             }
         }
-        if let Some(live) = live_ref(self.journal, &seat.to_any())
+        if let Some(live) = self.live_ref_for(&seat.to_any())
             && live.incarnation.same_server(&self.snap.incarnation)
             && let Some(id) = &live.tab
             && !self.owned_by_other(id, seat)
@@ -578,12 +619,22 @@ impl<'a> LiveIndex<'a> {
             let Some(live) = self.workspace(&ws.ts).filter(|l| l.stamped) else {
                 continue;
             };
+            let candidates: Vec<&WorkspaceInfo> = self
+                .snap
+                .workspaces
+                .iter()
+                .filter(|w| {
+                    w.id != live.ws.id
+                        && token_of(&w.metadata).is_none()
+                        && parse_nonce_label(&w.label).is_some()
+                })
+                .collect();
+            if candidates.is_empty() {
+                continue;
+            }
             let nonces = self.done_nonces(&any, &EffectKind::CreateWorkspace);
-            for w in &self.snap.workspaces {
-                if w.id != live.ws.id
-                    && token_of(&w.metadata).is_none()
-                    && nonces.contains(&w.label)
-                {
+            for w in candidates {
+                if nonces.contains(&w.label) {
                     out.push(Duplicate {
                         object: any.clone(),
                         copy: Surplus::Workspace(w),
@@ -596,9 +647,23 @@ impl<'a> LiveIndex<'a> {
             let Some((_, live)) = self.tab_for_seat(&tab.seat) else {
                 continue;
             };
+            let candidates: Vec<&TabInfo> = self
+                .snap
+                .workspaces
+                .iter()
+                .flat_map(|w| &w.tabs)
+                .filter(|t| {
+                    t.id != live.id
+                        && parse_nonce_label(&t.label).is_some()
+                        && self.tab_owner(&t.id).is_none()
+                })
+                .collect();
+            if candidates.is_empty() {
+                continue;
+            }
             let nonces = self.done_nonces(&any, &EffectKind::CreateTab);
-            for t in self.snap.workspaces.iter().flat_map(|w| &w.tabs) {
-                if t.id != live.id && nonces.contains(&t.label) && self.tab_owner(&t.id).is_none() {
+            for t in candidates {
+                if nonces.contains(&t.label) {
                     out.push(Duplicate {
                         object: any.clone(),
                         copy: Surplus::Tab(t),
@@ -702,6 +767,14 @@ fn has_open(journal: &Journal, object: &AnyId, kind: &EffectKind) -> bool {
         .unwrap_or(false)
 }
 
+fn restart_covered_with_launch(p: &DesiredPane, launched: bool) -> bool {
+    (p.had_agent || (p.harness.has_agent() && launched))
+        && p.threads_seat.is_some()
+        && p.seat_fact.as_ref().is_some_and(|f| {
+            Some(&f.seat) == p.threads_seat.as_ref() && f.state == SeatFactState::Unresolved
+        })
+}
+
 /// Statically covered by the restart resume rule (spec §9): the clone had an agent and threads says its seat
 /// is unresolved. With a resumable session the rule resumes it, without one it starts a fresh keyed agent
 /// (the key reattaches the seat). Whether the rule fires now is `plan_resume`'s question.
@@ -709,17 +782,13 @@ fn has_open(journal: &Journal, object: &AnyId, kind: &EffectKind) -> bool {
 /// A `launched:` meta counts as having had an agent for a non-shell harness (spec §4.3): graph started one even
 /// when its session was never captured, so the restart rule relaunches it (fresh when there is no session).
 fn restart_covered(journal: &Journal, p: &DesiredPane) -> bool {
-    (p.had_agent
-        || p.harness != crate::model::harness::Harness::Shell
-            && journal
-                .meta_get(&launched_key(&p.clone))
-                .ok()
-                .flatten()
-                .is_some())
-        && p.threads_seat.is_some()
-        && p.seat_fact.as_ref().is_some_and(|f| {
-            Some(&f.seat) == p.threads_seat.as_ref() && f.state == SeatFactState::Unresolved
-        })
+    let launched = p.harness.has_agent()
+        && journal
+            .meta_get(&launched_key(&p.clone))
+            .ok()
+            .flatten()
+            .is_some();
+    restart_covered_with_launch(p, launched)
 }
 
 /// An unseated clone that had an agent and holds a key reservation: the restart rule launches it so the keyed
@@ -744,10 +813,9 @@ pub fn launched_before(intent: &Option<SeatIntent>, changed_at: Timestamp) -> bo
 /// next pass. A keyless clone launches without one.
 fn start_needed(journal: &Journal, p: &DesiredPane, has_agent: bool) -> bool {
     let any = p.clone.to_any();
-    p.harness != crate::model::harness::Harness::Shell
+    p.harness.has_agent()
         && (p.key_reservation.is_some() || p.keyless)
         && !matches!(p.seat_intent, Some(SeatIntent::Restore { .. }))
-        && !restart_covered(journal, p)
         && p.occupant.is_none()
         && !has_agent
         && journal
@@ -755,66 +823,85 @@ fn start_needed(journal: &Journal, p: &DesiredPane, has_agent: bool) -> bool {
             .ok()
             .flatten()
             .is_none()
+        && !restart_covered_with_launch(p, false)
         && !has_open(journal, &any, &EffectKind::RelaunchOccupant)
 }
 
-/// Effects implied by `desired` against `snap`. `journal` supplies launch records, live refs and open rows.
-pub fn plan_effects(
-    desired: &DesiredRuntime,
-    snap: &HerdrSnapshot,
-    journal: &Journal,
-    now: Timestamp,
-) -> Vec<PlannedEffect> {
-    let idx = LiveIndex::new(snap, desired, journal);
-    let mut o = Out {
-        desired,
-        now,
-        planned: Vec::new(),
-        seen: BTreeSet::new(),
-    };
-
-    for ws in &desired.workspaces {
-        let ts_any = ws.ts.to_any();
-        let mut ws_dep: Vec<EffectId> = Vec::new();
-        match idx.workspace(&ws.ts) {
-            None => {
-                // An empty workspace is pointless (and Herdr closes it with its last tab): only create one when
-                // a seat tab is going into it.
-                let wanted = desired.tabs.iter().filter(|t| t.ts == ws.ts).any(|t| {
-                    !gates_recreation(desired, t)
-                        && (!t.is_unknown() || desired.restoring_seat(&t.seat))
-                        && !idx.missing_clones(&t.seat).is_empty()
-                });
-                if (ws.is_unknown() && !desired.restoring_teamspace(&ws.ts)) || !wanted {
-                    continue;
-                }
-                let c = o.mk(
-                    EffectKind::CreateWorkspace,
+fn plan_workspace(
+    o: &mut Out<'_>,
+    idx: &LiveIndex<'_>,
+    ws: &DesiredWorkspace,
+) -> Option<Vec<EffectId>> {
+    let desired = o.desired;
+    let ts_any = ws.ts.to_any();
+    match idx.workspace(&ws.ts) {
+        None => {
+            // An empty workspace is pointless (and Herdr closes it with its last tab): only create one when
+            // a seat tab is going into it.
+            let wanted = desired.tabs.iter().filter(|t| t.ts == ws.ts).any(|t| {
+                !gates_recreation(desired, t)
+                    && (!t.is_unknown() || desired.restoring_seat(&t.seat))
+                    && !idx.missing_clones(&t.seat).is_empty()
+            });
+            if (ws.is_unknown() && !desired.restoring_teamspace(&ws.ts)) || !wanted {
+                return None;
+            }
+            let c = o.mk(
+                EffectKind::CreateWorkspace,
+                ts_any.clone(),
+                ws.rev,
+                vec![pred(
                     ts_any.clone(),
-                    ws.rev,
-                    vec![pred(
-                        ts_any.clone(),
-                        ContainerKind::Workspace,
-                        EndState::Present,
-                        false,
-                    )],
-                    Some(&ws.name),
-                    vec![],
-                );
-                let s = o.mk(
+                    ContainerKind::Workspace,
+                    EndState::Present,
+                    false,
+                )],
+                Some(&ws.name),
+                vec![],
+            );
+            let s = o.mk(
+                EffectKind::StampToken,
+                ts_any.clone(),
+                ws.rev,
+                vec![],
+                None,
+                vec![c],
+            );
+            let r = o.mk(
+                EffectKind::RenameWorkspace,
+                ts_any.clone(),
+                ws.rev,
+                vec![pred(
+                    ts_any,
+                    ContainerKind::Workspace,
+                    EndState::Renamed {
+                        name: ws.name.clone(),
+                    },
+                    false,
+                )],
+                None,
+                vec![s],
+            );
+            Some(vec![r])
+        }
+        Some(l) => {
+            if !l.stamped {
+                o.mk(
                     EffectKind::StampToken,
                     ts_any.clone(),
                     ws.rev,
                     vec![],
                     None,
-                    vec![c],
+                    vec![],
                 );
-                let r = o.mk(
+            }
+            if l.ws.label != ws.name {
+                o.mk(
                     EffectKind::RenameWorkspace,
                     ts_any.clone(),
                     ws.rev,
                     vec![pred(
-                        ts_any.clone(),
+                        ts_any,
                         ContainerKind::Workspace,
                         EndState::Renamed {
                             name: ws.name.clone(),
@@ -822,197 +909,171 @@ pub fn plan_effects(
                         false,
                     )],
                     None,
-                    vec![s],
+                    vec![],
                 );
-                ws_dep = vec![r];
             }
-            Some(l) => {
-                if !l.stamped {
+            Some(Vec::new())
+        }
+    }
+}
+
+fn plan_tab(
+    o: &mut Out<'_>,
+    idx: &LiveIndex<'_>,
+    journal: &Journal,
+    tab: &DesiredTab,
+    ws_dep: &[EffectId],
+) {
+    let desired = o.desired;
+    let seat_any = tab.seat.to_any();
+    let panes: Vec<&DesiredPane> = desired
+        .panes_of(&tab.seat)
+        .filter(|p| !p.is_unknown())
+        .collect();
+    let tab_pred = |end: EndState| pred(seat_any.clone(), ContainerKind::Tab, end, false);
+    match idx.tab_for_seat(&tab.seat) {
+        None => {
+            // r2: no create_tab for a moved-out seat, nor when every active clone already lives elsewhere.
+            // Spec section 8 step 1: a pending Restore reopens the seat's tab even when it is Unknown (section 7:
+            // a bound id absent from the live snapshot vanished); any other Unknown tab gets no create.
+            if gates_recreation(desired, tab)
+                || (tab.is_unknown() && !desired.restoring_seat(&tab.seat))
+            {
+                return;
+            }
+            // A clone adopted into a pane outside the seat's own tab (undo from the caller's pane) is bound
+            // to a live pane already: it needs its token, and no tab of its own.
+            for p in &panes {
+                if let Some(lp) = idx.pane(&p.clone)
+                    && !lp.stamped
+                {
                     o.mk(
                         EffectKind::StampToken,
-                        ts_any.clone(),
-                        ws.rev,
+                        p.clone.to_any(),
+                        p.rev,
                         vec![],
-                        None,
-                        vec![],
-                    );
-                }
-                if l.ws.label != ws.name {
-                    o.mk(
-                        EffectKind::RenameWorkspace,
-                        ts_any.clone(),
-                        ws.rev,
-                        vec![pred(
-                            ts_any.clone(),
-                            ContainerKind::Workspace,
-                            EndState::Renamed {
-                                name: ws.name.clone(),
-                            },
-                            false,
-                        )],
                         None,
                         vec![],
                     );
                 }
             }
+            let missing = idx.missing_clones(&tab.seat);
+            let Some(first) = missing.first() else {
+                return;
+            };
+            let ct = o.mk(
+                EffectKind::CreateTab,
+                seat_any.clone(),
+                tab.rev,
+                vec![
+                    tab_pred(EndState::Present),
+                    pred(
+                        first.clone.to_any(),
+                        ContainerKind::Pane,
+                        EndState::Present,
+                        false,
+                    ),
+                ],
+                Some(&tab.name),
+                ws_dep.to_vec(),
+            );
+            let st = o.mk(
+                EffectKind::StampToken,
+                first.clone.to_any(),
+                first.rev,
+                vec![],
+                None,
+                vec![ct],
+            );
+            let rt = o.mk(
+                EffectKind::RenameTab,
+                seat_any.clone(),
+                tab.rev,
+                vec![tab_pred(EndState::Renamed {
+                    name: tab.name.clone(),
+                })],
+                None,
+                vec![st.clone()],
+            );
+            if start_needed(journal, first, false) {
+                o.mk(
+                    EffectKind::StartAgent,
+                    first.clone.to_any(),
+                    first.rev,
+                    vec![],
+                    None,
+                    vec![rt],
+                );
+            }
+            for p in &missing[1..] {
+                split_chain(o, journal, p, vec![st.clone()]);
+            }
         }
-
-        for tab in desired.tabs.iter().filter(|t| t.ts == ws.ts) {
-            let seat_any = tab.seat.to_any();
-            let panes: Vec<&DesiredPane> = desired
-                .panes_of(&tab.seat)
-                .filter(|p| !p.is_unknown())
-                .collect();
-            let tab_pred = |end: EndState| pred(seat_any.clone(), ContainerKind::Tab, end, false);
-            match idx.tab_for_seat(&tab.seat) {
-                None => {
-                    // r2: no create_tab for a moved-out seat, nor when every active clone already lives elsewhere.
-                    // Spec section 8 step 1: a pending Restore reopens the seat's tab even when it is Unknown (section 7:
-                    // a bound id absent from the live snapshot vanished); any other Unknown tab gets no create.
-                    if gates_recreation(desired, tab)
-                        || (tab.is_unknown() && !desired.restoring_seat(&tab.seat))
-                    {
-                        continue;
-                    }
-                    // A clone adopted into a pane outside the seat's own tab (undo from the caller's pane) is bound
-                    // to a live pane already: it needs its token, and no tab of its own.
-                    for p in &panes {
-                        if let Some(lp) = idx.pane(&p.clone)
-                            && !lp.stamped
-                        {
+        Some((_, live_tab)) => {
+            // §4.3.4: never relabel a tab bound to another seat, nor on behalf of a moved-out seat.
+            let foreign = idx.tab_owner(&live_tab.id).is_some_and(|o| o != tab.seat);
+            if live_tab.label != tab.name && !tab.moved_out && !foreign {
+                o.mk(
+                    EffectKind::RenameTab,
+                    seat_any.clone(),
+                    tab.rev,
+                    vec![tab_pred(EndState::Renamed {
+                        name: tab.name.clone(),
+                    })],
+                    None,
+                    vec![],
+                );
+            }
+            for p in panes {
+                match idx.pane(&p.clone) {
+                    None => split_chain(o, journal, p, vec![]),
+                    Some(lp) => {
+                        let any = p.clone.to_any();
+                        if !lp.stamped {
                             o.mk(
                                 EffectKind::StampToken,
-                                p.clone.to_any(),
+                                any.clone(),
                                 p.rev,
                                 vec![],
                                 None,
                                 vec![],
                             );
                         }
-                    }
-                    let missing = idx.missing_clones(&tab.seat);
-                    let Some(first) = missing.first() else {
-                        continue;
-                    };
-                    let ct = o.mk(
-                        EffectKind::CreateTab,
-                        seat_any.clone(),
-                        tab.rev,
-                        vec![
-                            tab_pred(EndState::Present),
-                            pred(
-                                first.clone.to_any(),
-                                ContainerKind::Pane,
-                                EndState::Present,
-                                false,
-                            ),
-                        ],
-                        Some(&tab.name),
-                        ws_dep.clone(),
-                    );
-                    let st = o.mk(
-                        EffectKind::StampToken,
-                        first.clone.to_any(),
-                        first.rev,
-                        vec![],
-                        None,
-                        vec![ct],
-                    );
-                    let rt = o.mk(
-                        EffectKind::RenameTab,
-                        seat_any.clone(),
-                        tab.rev,
-                        vec![tab_pred(EndState::Renamed {
-                            name: tab.name.clone(),
-                        })],
-                        None,
-                        vec![st.clone()],
-                    );
-                    if start_needed(journal, first, false) {
-                        o.mk(
-                            EffectKind::StartAgent,
-                            first.clone.to_any(),
-                            first.rev,
-                            vec![],
-                            None,
-                            vec![rt],
-                        );
-                    }
-                    for p in &missing[1..] {
-                        split_chain(&mut o, journal, p, vec![st.clone()]);
-                    }
-                }
-                Some((_, live_tab)) => {
-                    // §4.3.4: never relabel a tab bound to another seat, nor on behalf of a moved-out seat.
-                    let foreign = idx.tab_owner(&live_tab.id).is_some_and(|o| o != tab.seat);
-                    if live_tab.label != tab.name && !tab.moved_out && !foreign {
-                        o.mk(
-                            EffectKind::RenameTab,
-                            seat_any.clone(),
-                            tab.rev,
-                            vec![tab_pred(EndState::Renamed {
-                                name: tab.name.clone(),
-                            })],
-                            None,
-                            vec![],
-                        );
-                    }
-                    for p in panes {
-                        match idx.pane(&p.clone) {
-                            None => split_chain(&mut o, journal, p, vec![]),
-                            Some(lp) => {
-                                let any = p.clone.to_any();
-                                if !lp.stamped {
-                                    o.mk(
-                                        EffectKind::StampToken,
-                                        any.clone(),
-                                        p.rev,
-                                        vec![],
-                                        None,
-                                        vec![],
-                                    );
-                                }
-                                if start_needed(journal, p, lp.pane.agent.is_some()) {
-                                    o.mk(
-                                        EffectKind::StartAgent,
-                                        any.clone(),
-                                        p.rev,
-                                        vec![],
-                                        None,
-                                        vec![],
-                                    );
-                                }
-                                if p.occupant.is_some()
-                                    && lp.pane.agent.is_some()
-                                    && !has_open(journal, &any, &EffectKind::ReplaceSession)
-                                    && let Some(raw) =
-                                        journal.meta_get(&launched_key(&p.clone)).ok().flatten()
-                                    && serde_json::from_str::<serde_json::Value>(&raw)
-                                        .ok()
-                                        .as_ref()
-                                        != Some(&p.launch_shape())
-                                {
-                                    let seat_rev =
-                                        desired.seats.get(&p.seat).map_or(p.rev, |s| s.rev);
-                                    o.mk(
-                                        EffectKind::ReplaceSession,
-                                        any,
-                                        seat_rev,
-                                        vec![],
-                                        None,
-                                        vec![],
-                                    );
-                                }
-                            }
+                        if start_needed(journal, p, lp.pane.agent.is_some()) {
+                            o.mk(
+                                EffectKind::StartAgent,
+                                any.clone(),
+                                p.rev,
+                                vec![],
+                                None,
+                                vec![],
+                            );
+                        }
+                        if p.occupant.is_some()
+                            && lp.pane.agent.is_some()
+                            && !has_open(journal, &any, &EffectKind::ReplaceSession)
+                            && let Some(launched) = launched_shape(journal, &p.clone)
+                            && launched != p.launch_shape()
+                        {
+                            let seat_rev = desired.seats.get(&p.seat).map_or(p.rev, |s| s.rev);
+                            o.mk(
+                                EffectKind::ReplaceSession,
+                                any,
+                                seat_rev,
+                                vec![],
+                                None,
+                                vec![],
+                            );
                         }
                     }
                 }
             }
         }
     }
+}
 
-    plan_resume(&mut o, &idx, journal);
-    plan_closes(&mut o, &idx);
+fn plan_duplicates(o: &mut Out<'_>, idx: &LiveIndex<'_>, snap: &HerdrSnapshot) {
+    let desired = o.desired;
     for dup in idx.duplicates() {
         // One effect per copy: the Herdr id and incarnation name it, the nonce label lets the executor find it.
         let id = match &dup.copy {
@@ -1041,13 +1102,42 @@ pub fn plan_effects(
                     nonce_label: Some(dup.copy.label().to_owned()),
                     attempts: 0,
                     last_error: None,
-                    updated_at: now,
+                    updated_at: o.now,
                     sched: Default::default(),
                 },
                 deps: vec![],
             });
         }
     }
+}
+
+/// Effects implied by `desired` against `snap`. `journal` supplies launch records, live refs and open rows.
+pub fn plan_effects(
+    desired: &DesiredRuntime,
+    snap: &HerdrSnapshot,
+    journal: &Journal,
+    now: Timestamp,
+) -> Vec<PlannedEffect> {
+    let idx = LiveIndex::new(snap, desired, journal);
+    let mut o = Out {
+        desired,
+        now,
+        planned: Vec::new(),
+        seen: BTreeSet::new(),
+    };
+
+    for ws in &desired.workspaces {
+        let Some(ws_dep) = plan_workspace(&mut o, &idx, ws) else {
+            continue;
+        };
+        for tab in desired.tabs.iter().filter(|t| t.ts == ws.ts) {
+            plan_tab(&mut o, &idx, journal, tab, &ws_dep);
+        }
+    }
+
+    plan_resume(&mut o, &idx, journal);
+    plan_closes(&mut o, &idx);
+    plan_duplicates(&mut o, &idx, snap);
     o.planned
 }
 
@@ -1095,7 +1185,7 @@ fn plan_resume(o: &mut Out<'_>, idx: &LiveIndex<'_>, journal: &Journal) {
         let any = p.clone.to_any();
         let blocked_key = resume_blocked_key(&p.clone);
         let mut blocked: Option<serde_json::Value> = None;
-        let startable = p.harness != crate::model::harness::Harness::Shell && p.occupant.is_none();
+        let startable = p.harness.has_agent() && p.occupant.is_none();
         let pane = idx.bound_pane(&p.clone);
         // The first fresh `Unresolved` read of this incarnation: later `Resolved` reads are then known fresh.
         if let Some(changed) = changed_at
@@ -1192,9 +1282,6 @@ fn plan_resume(o: &mut Out<'_>, idx: &LiveIndex<'_>, journal: &Journal) {
                 }
             }
         }
-        // An acknowledged Restore with nothing to resume launches fresh, so it is never "not launchable": clear
-        // a key an earlier build wrote.
-        sync_meta(journal, &restore_stuck_key(&p.clone), None);
         put_meta_if_changed(
             journal,
             &blocked_key,

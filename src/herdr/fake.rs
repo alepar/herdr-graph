@@ -1,5 +1,6 @@
 //! In-memory Herdr for unit tests of the other beads: implements [`HerdrApi`], records calls, injects
 //! faults, and scripts the "user" side (closing, renaming, moving panes), emitting the matching events.
+use super::wire;
 use crate::model::harness::StartOutcome;
 use crate::model::{HerdrPaneId, HerdrTabId, HerdrTerminalId, HerdrWorkspaceId, Incarnation};
 use crate::ports::herdr::*;
@@ -56,6 +57,7 @@ struct FakeState {
     restarts: u64,
     workspaces: Vec<WorkspaceInfo>,
     envs: BTreeMap<HerdrPaneId, Vec<(String, String)>>,
+    agent_envs: BTreeMap<HerdrPaneId, Vec<(String, String)>>,
     processes: HashMap<HerdrPaneId, ProcessInfo>,
     calls: Vec<FakeCall>,
     faults: HashMap<String, VecDeque<Fault>>,
@@ -176,7 +178,21 @@ impl FakeState {
 
     fn drop_pane_state(&mut self, id: &HerdrPaneId) {
         self.envs.remove(id);
+        self.agent_envs.remove(id);
         self.processes.remove(id);
+        self.agent_names.remove(id);
+    }
+
+    fn remove_pane_from_tab(&mut self, tab_id: &HerdrTabId, p: &HerdrPaneId) -> (PaneInfo, bool) {
+        let tab = self.find_tab(tab_id).expect("source tab");
+        let i = tab
+            .panes
+            .iter()
+            .position(|q| &q.id == p)
+            .expect("pane in source tab");
+        let pane = tab.panes.remove(i);
+        let emptied = tab.panes.is_empty();
+        (pane, emptied)
     }
 
     /// Remove a workspace and everything in it; events: pane_closed per pane, tab_closed per tab, workspace_closed.
@@ -304,6 +320,11 @@ impl FakeHerdr {
         self.state.lock().unwrap().envs.get(pane).cloned()
     }
 
+    /// Env passed to `start_agent` for `pane`, if any.
+    pub fn agent_env(&self, pane: &HerdrPaneId) -> Option<Vec<(String, String)>> {
+        self.state.lock().unwrap().agent_envs.get(pane).cloned()
+    }
+
     fn emit(&self, events: Events) {
         let mut subs = self.events.lock().unwrap();
         for (name, payload) in events {
@@ -388,10 +409,11 @@ impl FakeHerdr {
         Ok(out)
     }
 
-    fn scripted(&self, f: impl FnOnce(&mut FakeState, &mut Events)) {
+    fn scripted<R>(&self, f: impl FnOnce(&mut FakeState, &mut Events) -> R) -> R {
         let mut ev = Vec::new();
-        f(&mut self.state.lock().unwrap(), &mut ev);
+        let out = f(&mut self.state.lock().unwrap(), &mut ev);
         self.emit(ev);
+        out
     }
 
     /// Apply every call parked by [`Fault::AppliedLate`], in order, emitting their events.
@@ -448,14 +470,7 @@ impl FakeHerdr {
             if &from == to_tab {
                 return;
             }
-            let from_tab = st.find_tab(&from).expect("source tab");
-            let i = from_tab
-                .panes
-                .iter()
-                .position(|q| &q.id == p)
-                .expect("pane in source tab");
-            let pane = from_tab.panes.remove(i);
-            let emptied = from_tab.panes.is_empty();
+            let (pane, emptied) = st.remove_pane_from_tab(&from, p);
             st.find_tab(to_tab).expect("target tab").panes.push(pane);
             ev.push((
                 "pane_moved",
@@ -476,20 +491,9 @@ impl FakeHerdr {
         ws: Option<&HerdrWorkspaceId>,
         label: &str,
     ) -> HerdrTabId {
-        let out = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let slot = out.clone();
-        self.scripted(move |st, ev| {
-            let Some(from) = st.tab_of_pane(p) else {
-                return;
-            };
-            let from_tab = st.find_tab(&from).expect("source tab");
-            let i = from_tab
-                .panes
-                .iter()
-                .position(|q| &q.id == p)
-                .expect("pane in source tab");
-            let pane = from_tab.panes.remove(i);
-            let emptied = from_tab.panes.is_empty();
+        self.scripted(|st, ev| {
+            let from = st.tab_of_pane(p).expect("pane moved");
+            let (pane, emptied) = st.remove_pane_from_tab(&from, p);
             let tab_id = st.tab_id();
             let tab = TabInfo {
                 id: tab_id.clone(),
@@ -527,9 +531,8 @@ impl FakeHerdr {
             if emptied {
                 st.remove_tab(&from, ev);
             }
-            *slot.lock().unwrap() = Some(tab_id);
-        });
-        out.lock().unwrap().clone().expect("pane moved")
+            tab_id
+        })
     }
 
     /// An agent appears in (`Some`) or leaves (`None`) a pane.
@@ -555,58 +558,84 @@ impl FakeHerdr {
     }
 
     pub fn add_user_pane(&self, tab: &HerdrTabId, label: &str) -> HerdrPaneId {
-        let mut id = None;
         self.scripted(|st, ev| {
-            let Some(ws) = st.ws_of_tab(tab) else { return };
+            let ws = st.ws_of_tab(tab).expect("add_user_pane: unknown tab");
             let cwd = PathBuf::from("/");
             let pane = st.new_pane(Some(label.to_owned()), cwd, Vec::new());
-            id = Some(pane.id.clone());
+            let id = pane.id.clone();
             ev.push((
                 "pane_created",
                 json!({ "pane_id": pane.id, "tab_id": tab, "workspace_id": ws }),
             ));
             st.find_tab(tab).expect("tab").panes.push(pane);
-        });
-        id.expect("add_user_pane: unknown tab")
+            id
+        })
     }
 
-    /// Simulate a Herdr restart: new generation and server pid, every pane gets a fresh pane id, terminal
-    /// ids are kept or regenerated, pane/workspace metadata is kept or dropped, and subscribers disconnect.
-    pub fn restart(&self, keep_metadata: bool, keep_terminal_ids: bool) {
+    fn do_restart(&self, new_pane_ids: bool, keep_metadata: bool, keep_terminal_ids: bool) {
         {
             let mut st = self.state.lock().unwrap();
             st.generation += 1;
             st.restarts += 1;
             let mut workspaces = std::mem::take(&mut st.workspaces);
-            let mut envs = std::mem::take(&mut st.envs);
-            let mut processes = std::mem::take(&mut st.processes);
+            let mut envs = if new_pane_ids {
+                std::mem::take(&mut st.envs)
+            } else {
+                BTreeMap::new()
+            };
+            let mut agent_envs = if new_pane_ids {
+                std::mem::take(&mut st.agent_envs)
+            } else {
+                BTreeMap::new()
+            };
+            let mut processes = if new_pane_ids {
+                std::mem::take(&mut st.processes)
+            } else {
+                HashMap::new()
+            };
+            let mut agent_names = if new_pane_ids {
+                std::mem::take(&mut st.agent_names)
+            } else {
+                HashMap::new()
+            };
             for ws in &mut workspaces {
                 if !keep_metadata {
                     ws.metadata.clear();
                 }
                 for pane in ws.tabs.iter_mut().flat_map(|t| t.panes.iter_mut()) {
-                    let old = pane.id.clone();
-                    pane.id = st.pane_id();
                     if !keep_metadata {
                         pane.metadata.clear();
                     }
                     if !keep_terminal_ids {
                         pane.terminal_id = Some(st.term_id());
                     }
-                    if let Some(e) = envs.remove(&old) {
-                        st.envs.insert(pane.id.clone(), e);
-                    }
-                    if let Some(pr) = processes.remove(&old) {
-                        st.processes.insert(pane.id.clone(), pr);
-                    }
-                    if let Some(n) = st.agent_names.remove(&old) {
-                        st.agent_names.insert(pane.id.clone(), n);
+                    if new_pane_ids {
+                        let old = pane.id.clone();
+                        pane.id = st.pane_id();
+                        if let Some(e) = envs.remove(&old) {
+                            st.envs.insert(pane.id.clone(), e);
+                        }
+                        if let Some(ae) = agent_envs.remove(&old) {
+                            st.agent_envs.insert(pane.id.clone(), ae);
+                        }
+                        if let Some(pr) = processes.remove(&old) {
+                            st.processes.insert(pane.id.clone(), pr);
+                        }
+                        if let Some(n) = agent_names.remove(&old) {
+                            st.agent_names.insert(pane.id.clone(), n);
+                        }
                     }
                 }
             }
             st.workspaces = workspaces;
         }
         self.disconnect_subscribers();
+    }
+
+    /// Simulate a Herdr restart: new generation and server pid, every pane gets a fresh pane id, terminal
+    /// ids are kept or regenerated, pane/workspace metadata is kept or dropped, and subscribers disconnect.
+    pub fn restart(&self, keep_metadata: bool, keep_terminal_ids: bool) {
+        self.do_restart(true, keep_metadata, keep_terminal_ids);
     }
 
     /// Simulate a Herdr cold restart that restores its session with the pane ids preserved (as it preserves
@@ -614,46 +643,14 @@ impl FakeHerdr {
     /// kept or dropped, subscribers disconnected; every pane keeps its id, env and process. `restart` models
     /// the case where pane ids are not preserved.
     pub fn cold_restart_keeping_pane_ids(&self, keep_metadata: bool) {
-        {
-            let mut st = self.state.lock().unwrap();
-            st.generation += 1;
-            st.restarts += 1;
-            let mut workspaces = std::mem::take(&mut st.workspaces);
-            for ws in &mut workspaces {
-                if !keep_metadata {
-                    ws.metadata.clear();
-                }
-                for pane in ws.tabs.iter_mut().flat_map(|t| t.panes.iter_mut()) {
-                    if !keep_metadata {
-                        pane.metadata.clear();
-                    }
-                    pane.terminal_id = Some(st.term_id());
-                }
-            }
-            st.workspaces = workspaces;
-        }
-        self.disconnect_subscribers();
+        self.do_restart(false, keep_metadata, false);
     }
 
     /// Simulate `herdr update --handoff`: new generation and server pid, but every workspace, tab and pane id,
     /// agent, env and process survives; terminal ids are reallocated, pane/workspace metadata tokens are dropped,
     /// and subscribers disconnect. `restart` models a cold restart (new pane ids) and is not this.
     pub fn live_handoff(&self) {
-        {
-            let mut st = self.state.lock().unwrap();
-            st.generation += 1;
-            st.restarts += 1;
-            let mut workspaces = std::mem::take(&mut st.workspaces);
-            for ws in &mut workspaces {
-                ws.metadata.clear();
-                for pane in ws.tabs.iter_mut().flat_map(|t| t.panes.iter_mut()) {
-                    pane.metadata.clear();
-                    pane.terminal_id = Some(st.term_id());
-                }
-            }
-            st.workspaces = workspaces;
-        }
-        self.disconnect_subscribers();
+        self.do_restart(false, false, false);
     }
 
     /// Test-only: every workspace and tab gets a fresh id (panes, labels and metadata kept), modelling ids that
@@ -689,13 +686,13 @@ impl HerdrApi for FakeHerdr {
         let mut st = self.state.lock().unwrap();
         if let Some(f) = st
             .faults
-            .get_mut("session.snapshot")
+            .get_mut(wire::M_SNAPSHOT)
             .and_then(VecDeque::pop_front)
         {
             return match f {
                 Fault::Unavailable => Err(HerdrError::Unavailable("fake: unavailable".into())),
                 Fault::Timeout | Fault::LostResponse | Fault::Hang => Err(HerdrError::Timeout),
-                Fault::Rejected(m) => Err(rejected("session.snapshot", m)),
+                Fault::Rejected(m) => Err(rejected(wire::M_SNAPSHOT, m)),
                 Fault::StartOutcome(_) | Fault::AppliedLate => Ok(HerdrSnapshot {
                     incarnation: st.incarnation(),
                     workspaces: st.workspaces.clone(),
@@ -714,7 +711,7 @@ impl HerdrApi for FakeHerdr {
             .lock()
             .unwrap()
             .faults
-            .get_mut("events.subscribe")
+            .get_mut(wire::M_SUBSCRIBE)
             .and_then(VecDeque::pop_front)
         {
             return Err(HerdrError::Unavailable("fake: unavailable".into()));
@@ -727,7 +724,7 @@ impl HerdrApi for FakeHerdr {
 
     async fn create_workspace(&self, req: CreateWorkspace) -> Result<Created, HerdrError> {
         self.create(
-            "workspace.create",
+            wire::M_WORKSPACE_CREATE,
             FakeCall::CreateWorkspace(req.clone()),
             move |st, ev| {
                 let ws_id = st.ws_id();
@@ -769,11 +766,14 @@ impl HerdrApi for FakeHerdr {
 
     async fn rename_workspace(&self, id: &HerdrWorkspaceId, label: &str) -> Result<(), HerdrError> {
         self.mutate(
-            "workspace.rename",
+            wire::M_WORKSPACE_RENAME,
             FakeCall::RenameWorkspace(id.clone(), label.to_owned()),
             |st, ev| {
                 let ws = st.find_ws(id).ok_or_else(|| {
-                    rejected("workspace.rename", format!("workspace {id} not found"))
+                    rejected(
+                        wire::M_WORKSPACE_RENAME,
+                        format!("workspace {id} not found"),
+                    )
                 })?;
                 ws.label = label.to_owned();
                 ev.push((
@@ -788,11 +788,11 @@ impl HerdrApi for FakeHerdr {
 
     async fn close_workspace(&self, id: &HerdrWorkspaceId) -> Result<(), HerdrError> {
         self.mutate(
-            "workspace.close",
+            wire::M_WORKSPACE_CLOSE,
             FakeCall::CloseWorkspace(id.clone()),
             |st, ev| {
                 st.find_ws(id).ok_or_else(|| {
-                    rejected("workspace.close", format!("workspace {id} not found"))
+                    rejected(wire::M_WORKSPACE_CLOSE, format!("workspace {id} not found"))
                 })?;
                 st.remove_ws(id, ev);
                 Ok(())
@@ -803,12 +803,13 @@ impl HerdrApi for FakeHerdr {
 
     async fn create_tab(&self, req: CreateTab) -> Result<Created, HerdrError> {
         self.create(
-            "tab.create",
+            wire::M_TAB_CREATE,
             FakeCall::CreateTab(req.clone()),
             move |st, ev| {
                 let ws = req.workspace.clone();
-                st.find_ws(&ws)
-                    .ok_or_else(|| rejected("tab.create", format!("workspace {ws} not found")))?;
+                st.find_ws(&ws).ok_or_else(|| {
+                    rejected(wire::M_TAB_CREATE, format!("workspace {ws} not found"))
+                })?;
                 let tab_id = st.tab_id();
                 let pane = st.new_pane(None, req.cwd.clone(), req.env.clone());
                 let pane_id = pane.id.clone();
@@ -837,13 +838,13 @@ impl HerdrApi for FakeHerdr {
 
     async fn rename_tab(&self, id: &HerdrTabId, label: &str) -> Result<(), HerdrError> {
         self.mutate(
-            "tab.rename",
+            wire::M_TAB_RENAME,
             FakeCall::RenameTab(id.clone(), label.to_owned()),
             |st, ev| {
                 let ws = st.ws_of_tab(id);
                 let tab = st
                     .find_tab(id)
-                    .ok_or_else(|| rejected("tab.rename", format!("tab {id} not found")))?;
+                    .ok_or_else(|| rejected(wire::M_TAB_RENAME, format!("tab {id} not found")))?;
                 tab.label = label.to_owned();
                 ev.push((
                     "tab_renamed",
@@ -856,22 +857,26 @@ impl HerdrApi for FakeHerdr {
     }
 
     async fn close_tab(&self, id: &HerdrTabId) -> Result<(), HerdrError> {
-        self.mutate("tab.close", FakeCall::CloseTab(id.clone()), |st, ev| {
-            st.find_tab(id)
-                .ok_or_else(|| rejected("tab.close", format!("tab {id} not found")))?;
-            st.remove_tab(id, ev);
-            Ok(())
-        })
+        self.mutate(
+            wire::M_TAB_CLOSE,
+            FakeCall::CloseTab(id.clone()),
+            |st, ev| {
+                st.find_tab(id)
+                    .ok_or_else(|| rejected(wire::M_TAB_CLOSE, format!("tab {id} not found")))?;
+                st.remove_tab(id, ev);
+                Ok(())
+            },
+        )
         .await
     }
 
     async fn split_pane(&self, req: SplitPane) -> Result<Created, HerdrError> {
         self.create(
-            "pane.split",
+            wire::M_PANE_SPLIT,
             FakeCall::SplitPane(req.clone()),
             move |st, ev| {
                 let tab_id = st.tab_of_pane(&req.target).ok_or_else(|| {
-                    rejected("pane.split", format!("pane {} not found", req.target))
+                    rejected(wire::M_PANE_SPLIT, format!("pane {} not found", req.target))
                 })?;
                 let ws = st.ws_of_tab(&tab_id).expect("workspace of tab");
                 let pane = st.new_pane(None, req.cwd.clone(), req.env.clone());
@@ -893,12 +898,12 @@ impl HerdrApi for FakeHerdr {
 
     async fn rename_pane(&self, id: &HerdrPaneId, label: &str) -> Result<(), HerdrError> {
         self.mutate(
-            "pane.rename",
+            wire::M_PANE_RENAME,
             FakeCall::RenamePane(id.clone(), label.to_owned()),
             |st, ev| {
                 let pane = st
                     .find_pane(id)
-                    .ok_or_else(|| rejected("pane.rename", format!("pane {id} not found")))?;
+                    .ok_or_else(|| rejected(wire::M_PANE_RENAME, format!("pane {id} not found")))?;
                 pane.label = Some(label.to_owned());
                 ev.push(("pane_updated", json!({ "pane_id": id })));
                 Ok(())
@@ -908,12 +913,16 @@ impl HerdrApi for FakeHerdr {
     }
 
     async fn close_pane(&self, id: &HerdrPaneId) -> Result<(), HerdrError> {
-        self.mutate("pane.close", FakeCall::ClosePane(id.clone()), |st, ev| {
-            st.find_pane(id)
-                .ok_or_else(|| rejected("pane.close", format!("pane {id} not found")))?;
-            st.remove_pane(id, ev);
-            Ok(())
-        })
+        self.mutate(
+            wire::M_PANE_CLOSE,
+            FakeCall::ClosePane(id.clone()),
+            |st, ev| {
+                st.find_pane(id)
+                    .ok_or_else(|| rejected(wire::M_PANE_CLOSE, format!("pane {id} not found")))?;
+                st.remove_pane(id, ev);
+                Ok(())
+            },
+        )
         .await
     }
 
@@ -924,10 +933,10 @@ impl HerdrApi for FakeHerdr {
         value: &str,
     ) -> Result<(), HerdrError> {
         let call = FakeCall::ReportPaneMetadata(id.clone(), key.to_owned(), value.to_owned());
-        self.mutate("pane.report_metadata", call, |st, ev| {
-            let pane = st
-                .find_pane(id)
-                .ok_or_else(|| rejected("pane.report_metadata", format!("pane {id} not found")))?;
+        self.mutate(wire::M_PANE_REPORT_METADATA, call, |st, ev| {
+            let pane = st.find_pane(id).ok_or_else(|| {
+                rejected(wire::M_PANE_REPORT_METADATA, format!("pane {id} not found"))
+            })?;
             pane.metadata.insert(key.to_owned(), value.to_owned());
             ev.push(("pane_updated", json!({ "pane_id": id })));
             Ok(())
@@ -942,10 +951,10 @@ impl HerdrApi for FakeHerdr {
         value: &str,
     ) -> Result<(), HerdrError> {
         let call = FakeCall::ReportWorkspaceMetadata(id.clone(), key.to_owned(), value.to_owned());
-        self.mutate("workspace.report_metadata", call, |st, ev| {
+        self.mutate(wire::M_WORKSPACE_REPORT_METADATA, call, |st, ev| {
             let ws = st.find_ws(id).ok_or_else(|| {
                 rejected(
-                    "workspace.report_metadata",
+                    wire::M_WORKSPACE_REPORT_METADATA,
                     format!("workspace {id} not found"),
                 )
             })?;
@@ -957,7 +966,7 @@ impl HerdrApi for FakeHerdr {
     }
 
     async fn start_agent(&self, req: StartAgent) -> Result<StartOutcome, HerdrError> {
-        let fault = self.enter("agent.start", FakeCall::StartAgent(req.clone()))?;
+        let fault = self.enter(wire::M_AGENT_START, FakeCall::StartAgent(req.clone()))?;
         if let Some(Fault::StartOutcome(o)) = fault {
             return Ok(o);
         }
@@ -966,9 +975,17 @@ impl HerdrApi for FakeHerdr {
             let mut st = self.state.lock().unwrap();
             let label = st
                 .find_pane(&req.pane)
-                .ok_or_else(|| rejected("agent.start", format!("pane {} not found", req.pane)))?
+                .ok_or_else(|| {
+                    rejected(wire::M_AGENT_START, format!("pane {} not found", req.pane))
+                })?
                 .label
                 .clone();
+            if !req.env.is_empty() {
+                if let Err(reason) = super::client::export_line(&req.env) {
+                    return Ok(StartOutcome::NeedsRevision { reason });
+                }
+                st.agent_envs.insert(req.pane.clone(), req.env.clone());
+            }
             // The client's naming and its one retry on `agent_name_taken`, against Herdr's uniqueness rule.
             let names = super::client::agent_names(label.as_deref(), &req.kind, &req.pane);
             let Some(name) = names
@@ -1019,12 +1036,12 @@ impl HerdrApi for FakeHerdr {
         st.processes
             .get(pane)
             .cloned()
-            .ok_or_else(|| rejected("pane.process_info", format!("pane {pane} not found")))
+            .ok_or_else(|| rejected(wire::M_PANE_PROCESS_INFO, format!("pane {pane} not found")))
     }
 
     async fn send_keys(&self, pane: &HerdrPaneId, keys: &[KeyInput]) -> Result<(), HerdrError> {
         self.mutate(
-            "agent.send_keys",
+            wire::M_PANE_SEND_KEYS,
             FakeCall::SendKeys(pane.clone(), keys.to_vec()),
             |_, _| Ok(()),
         )

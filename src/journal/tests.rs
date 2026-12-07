@@ -678,3 +678,47 @@ fn journal_open_upgrades_user_version_and_is_reopenable() {
         .unwrap();
     assert_eq!(idx.as_deref(), Some("ops_committed_plan"));
 }
+
+#[test]
+fn unconsumed_prediction_effects_filters_empty_terminal_and_used() {
+    use crate::model::effect::{ContainerKind, EndState, PredictedEnd};
+    let (_t, j) = open();
+    let op = j.admit(&req("a"), t0()).unwrap();
+    let pred = vec![PredictedEnd {
+        object: SeatId::new().to_any(),
+        container: ContainerKind::Tab,
+        end: EndState::Closed,
+        induced: false,
+    }];
+    let mut pending_pred = effect(&op, &SeatId::new().to_any(), 1, EffectStatus::Pending);
+    pending_pred.predicted = pred.clone();
+    let mut done_pred = effect(&op, &SeatId::new().to_any(), 2, EffectStatus::Done);
+    done_pred.predicted = pred.clone();
+    let mut done_used = effect(&op, &SeatId::new().to_any(), 3, EffectStatus::Done);
+    done_used.predicted = pred.clone();
+    let mut obsolete_pred = effect(&op, &SeatId::new().to_any(), 4, EffectStatus::Obsolete);
+    obsolete_pred.predicted = pred;
+    let done_empty = effect(&op, &SeatId::new().to_any(), 5, EffectStatus::Done);
+
+    for r in [
+        &pending_pred,
+        &done_pred,
+        &done_used,
+        &obsolete_pred,
+        &done_empty,
+    ] {
+        j.upsert_effect(r).unwrap();
+    }
+    j.meta_set(&format!("pred_used:{}", done_used.id), "1")
+        .unwrap();
+
+    let got: Vec<_> = j
+        .unconsumed_prediction_effects()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(got.len(), 2);
+    assert!(got.contains(&pending_pred.id));
+    assert!(got.contains(&done_pred.id));
+}

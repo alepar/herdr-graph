@@ -1,6 +1,6 @@
 //! `HerdrClient`: NDJSON-over-Unix-socket implementation of [`HerdrApi`] (spec §4.1).
 use super::incarnation;
-use super::wire::{self, Frame, WireRequest};
+use super::wire::{self, Frame, WireRequest, WireResponse};
 use crate::model::harness::StartOutcome;
 use crate::model::{HerdrPaneId, HerdrTabId, HerdrWorkspaceId, Incarnation};
 use crate::ports::herdr::*;
@@ -64,7 +64,7 @@ pub fn agent_names(label: Option<&str>, kind: &str, pane: &HerdrPaneId) -> [Stri
 }
 
 /// The shell line exporting `env`, or why a name or value is not safe to type into a shell unquoted.
-fn export_line(env: &[(String, String)]) -> Result<String, String> {
+pub(crate) fn export_line(env: &[(String, String)]) -> Result<String, String> {
     let mut vars = Vec::with_capacity(env.len());
     for (k, v) in env {
         let name_ok = k
@@ -115,16 +115,17 @@ fn created(v: &Value) -> Created {
     }
 }
 
-/// One request = one connection: connect, write one NDJSON line, read lines until our response.
-async fn rpc(
+/// Connect, write one NDJSON request line, and read frames until the matching `WireResponse`.
+/// Rejects `error` responses via `wire::error_to_rejected`.
+async fn send_and_read_response(
     socket: &Path,
-    id: String,
+    id: &str,
     method: &'static str,
     params: Value,
     limit: Duration,
-) -> Result<Value, HerdrError> {
+) -> Result<(BufReader<UnixStream>, WireResponse), HerdrError> {
     let line = WireRequest {
-        id: id.clone(),
+        id: id.to_owned(),
         method,
         params,
     }
@@ -153,18 +154,29 @@ async fn rpc(
             if resp.id.as_deref().is_some_and(|r| r != id && !r.is_empty()) {
                 continue;
             }
-            return match (resp.result, resp.error) {
-                (_, Some(e)) => Err(wire::error_to_rejected(method, &e)),
-                (Some(r), None) => Ok(r),
-                (None, None) => Err(HerdrError::Protocol(format!(
-                    "{method}: response has neither result nor error"
-                ))),
-            };
+            if let Some(e) = resp.error {
+                return Err(wire::error_to_rejected(method, &e));
+            }
+            return Ok((reader, resp));
         }
     };
     tokio::time::timeout(limit, exchange)
         .await
         .unwrap_or(Err(HerdrError::Timeout))
+}
+
+/// One request = one connection: connect, write one NDJSON line, read lines until our response.
+async fn rpc(
+    socket: &Path,
+    id: String,
+    method: &'static str,
+    params: Value,
+    limit: Duration,
+) -> Result<Value, HerdrError> {
+    let (_, resp) = send_and_read_response(socket, &id, method, params, limit).await?;
+    resp.result.ok_or_else(|| {
+        HerdrError::Protocol(format!("{method}: response has neither result nor error"))
+    })
 }
 
 /// Connect, subscribe to every topic, and wait for the acknowledgement. Returns the live connection.
@@ -198,41 +210,16 @@ async fn open_subscription(
                 subs.push(json!({ "type": wire::TOPIC_AGENT_STATUS, "pane_id": pid }));
             }
         }
-        let line = WireRequest {
-            id: id.clone(),
-            method: wire::M_SUBSCRIBE,
-            params: json!({ "subscriptions": subs }),
-        }
-        .to_line()?;
-        let handshake = async {
-            let mut stream = UnixStream::connect(socket)
-                .await
-                .map_err(|e| HerdrError::Unavailable(format!("{}: {e}", socket.display())))?;
-            stream.write_all(&line).await.map_err(unavailable)?;
-            let mut reader = BufReader::new(stream);
-            let mut buf = String::new();
-            loop {
-                buf.clear();
-                match reader.read_line(&mut buf).await {
-                    Ok(0) | Err(_) => return Err(HerdrError::Timeout),
-                    Ok(_) => {}
-                }
-                if buf.trim().is_empty() {
-                    continue;
-                }
-                if let Frame::Response(resp) = wire::parse_frame(buf.trim())? {
-                    return match resp.error {
-                        Some(e) => Err(wire::error_to_rejected(wire::M_SUBSCRIBE, &e)),
-                        None => Ok(reader),
-                    };
-                }
-            }
-        };
-        match tokio::time::timeout(limit, handshake)
-            .await
-            .unwrap_or(Err(HerdrError::Timeout))
+        match send_and_read_response(
+            socket,
+            &id,
+            wire::M_SUBSCRIBE,
+            json!({ "subscriptions": subs }),
+            limit,
+        )
+        .await
         {
-            Ok(r) => return Ok(r),
+            Ok((reader, _)) => return Ok(reader),
             Err(e) if wire::is_code(&e, "pane_not_found") => last = e,
             Err(e) => return Err(e),
         }

@@ -17,7 +17,7 @@ use crate::model::{
 use crate::ports::herdr::{AgentSession, HerdrSnapshot, PaneInfo, TabInfo, WorkspaceInfo};
 use crate::reconcile::desired::DesiredRuntime;
 use crate::reconcile::planner::token_of;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -48,44 +48,59 @@ impl Matches {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct PaneLoc<'a> {
     pub ws: &'a WorkspaceInfo,
     pub tab: &'a TabInfo,
     pub pane: &'a PaneInfo,
 }
 
-pub fn pane_locs(snap: &HerdrSnapshot) -> BTreeMap<HerdrPaneId, PaneLoc<'_>> {
-    let mut out = BTreeMap::new();
-    for ws in &snap.workspaces {
-        for tab in &ws.tabs {
-            for pane in &tab.panes {
-                out.insert(pane.id.clone(), PaneLoc { ws, tab, pane });
+/// Pre-indexed view of a [`HerdrSnapshot`] built once per step/plan pass.
+pub(crate) struct SnapshotIndex<'a> {
+    pub snap: &'a HerdrSnapshot,
+    pub ws_by_id: HashMap<&'a HerdrWorkspaceId, &'a WorkspaceInfo>,
+    pub tab_by_id: HashMap<&'a HerdrTabId, (&'a WorkspaceInfo, &'a TabInfo)>,
+    pub pane_by_id: HashMap<&'a HerdrPaneId, PaneLoc<'a>>,
+}
+
+impl<'a> SnapshotIndex<'a> {
+    pub fn new(snap: &'a HerdrSnapshot) -> Self {
+        let mut ws_by_id = HashMap::with_capacity(snap.workspaces.len());
+        let mut tab_by_id = HashMap::new();
+        let mut pane_by_id = HashMap::new();
+        for ws in &snap.workspaces {
+            ws_by_id.insert(&ws.id, ws);
+            for tab in &ws.tabs {
+                tab_by_id.insert(&tab.id, (ws, tab));
+                for pane in &tab.panes {
+                    pane_by_id.insert(&pane.id, PaneLoc { ws, tab, pane });
+                }
             }
         }
+        Self {
+            snap,
+            ws_by_id,
+            tab_by_id,
+            pane_by_id,
+        }
     }
-    out
-}
 
-pub fn find_tab<'a>(
-    snap: &'a HerdrSnapshot,
-    id: &HerdrTabId,
-) -> Option<(&'a WorkspaceInfo, &'a TabInfo)> {
-    snap.workspaces
-        .iter()
-        .find_map(|w| w.tabs.iter().find(|t| &t.id == id).map(|t| (w, t)))
-}
+    pub fn ws(&self, id: &HerdrWorkspaceId) -> Option<&'a WorkspaceInfo> {
+        self.ws_by_id.get(id).copied()
+    }
 
-pub fn find_ws<'a>(snap: &'a HerdrSnapshot, id: &HerdrWorkspaceId) -> Option<&'a WorkspaceInfo> {
-    snap.workspaces.iter().find(|w| &w.id == id)
+    pub fn tab(&self, id: &HerdrTabId) -> Option<(&'a WorkspaceInfo, &'a TabInfo)> {
+        self.tab_by_id.get(id).copied()
+    }
+
+    pub fn pane(&self, id: &HerdrPaneId) -> Option<&PaneLoc<'a>> {
+        self.pane_by_id.get(id)
+    }
 }
 
 /// Native id of the clone's current occupant session.
 pub fn current_native_id(c: &CloneRecord) -> Option<&str> {
-    let occ = c.occupant.as_ref()?;
-    c.sessions
-        .iter()
-        .find(|s| s.id == occ.native_session)
-        .map(|s| s.native_session_id.as_str())
+    c.occupant_native_id()
 }
 
 /// The cwd graph recorded for the clone: its latest native session's, else the cwd it was created with.
@@ -109,7 +124,10 @@ pub fn agent_session_id(p: &PaneInfo) -> Option<String> {
 /// clone's pane id holds in any incarnation (Herdr preserves pane ids across restore, as it does tab and
 /// workspace ids; an absent id is Unknown). A seated clone is located by SeatObservation, so only the binding
 /// SeatObservation last wrote (the snapshot's own incarnation) counts: never one from before a restart.
-fn bound_pane_claim<'a>(c: &'a CloneRecord, inc: &Incarnation) -> Option<&'a HerdrPaneId> {
+pub(crate) fn bound_pane_claim<'a>(
+    c: &'a CloneRecord,
+    inc: &Incarnation,
+) -> Option<&'a HerdrPaneId> {
     let b = c.runtime.bound.as_ref()?;
     if c.threads_seat.is_some() && &b.incarnation != inc {
         return None;
@@ -119,7 +137,7 @@ fn bound_pane_claim<'a>(c: &'a CloneRecord, inc: &Incarnation) -> Option<&'a Her
 
 /// The pane carries the token of a graph object other than `clone` that is not a retired clone (a retired
 /// clone's leftover token does not hold the pane; see pass 1).
-fn carries_other_token(
+pub(crate) fn carries_other_token(
     d: &DesiredRuntime,
     metadata: &BTreeMap<String, String>,
     clone: &CloneId,
@@ -137,38 +155,47 @@ fn carries_other_token(
 }
 
 pub fn match_snapshot(snap: &HerdrSnapshot, d: &DesiredRuntime) -> Matches {
+    match_snapshot_indexed(&SnapshotIndex::new(snap), d)
+}
+
+pub(crate) fn match_snapshot_indexed(idx: &SnapshotIndex<'_>, d: &DesiredRuntime) -> Matches {
+    let snap = idx.snap;
     let mut m = Matches::default();
-    let locs = pane_locs(snap);
 
     // Panes, pass 1: graph token. A seated active clone is never located by token; threads decides.
-    for (pid, loc) in &locs {
-        let Some(any) = token_of(&loc.pane.metadata) else {
-            continue;
-        };
-        if any.kind() != IdKind::Clone {
-            continue;
-        }
-        let Ok(c) = CloneId::parse(any.as_str()) else {
-            continue;
-        };
-        let Some(rec) = d.clones.get(&c) else {
-            continue;
-        };
-        if rec.lifecycle == CloneLifecycle::Active && rec.threads_seat.is_some() {
-            continue;
-        }
-        // A retired clone's leftover token must not hold a pane an active clone's committed binding names (an
-        // undo adopted it): pass 2 links the pane to that clone, so it is never taken for gone before re-stamping.
-        if rec.lifecycle == CloneLifecycle::Retired
-            && d.clones.values().any(|o| {
-                o.lifecycle == CloneLifecycle::Active
-                    && bound_pane_claim(o, &snap.incarnation) == Some(pid)
-            })
-        {
-            continue;
-        }
-        if !m.clone_pane.contains_key(&c) {
-            m.link_pane(pid, &c);
+    for ws in &snap.workspaces {
+        for tab in &ws.tabs {
+            for pane in &tab.panes {
+                let pid = &pane.id;
+                let Some(any) = token_of(&pane.metadata) else {
+                    continue;
+                };
+                if any.kind() != IdKind::Clone {
+                    continue;
+                }
+                let Ok(c) = CloneId::parse(any.as_str()) else {
+                    continue;
+                };
+                let Some(rec) = d.clones.get(&c) else {
+                    continue;
+                };
+                if rec.lifecycle == CloneLifecycle::Active && rec.threads_seat.is_some() {
+                    continue;
+                }
+                // A retired clone's leftover token must not hold a pane an active clone's committed binding names (an
+                // undo adopted it): pass 2 links the pane to that clone, so it is never taken for gone before re-stamping.
+                if rec.lifecycle == CloneLifecycle::Retired
+                    && d.clones.values().any(|o| {
+                        o.lifecycle == CloneLifecycle::Active
+                            && bound_pane_claim(o, &snap.incarnation) == Some(pid)
+                    })
+                {
+                    continue;
+                }
+                if !m.clone_pane.contains_key(&c) {
+                    m.link_pane(pid, &c);
+                }
+            }
         }
     }
     // Pass 2: the pane the committed binding names. Seatless clone: the preserved pane id, unless the pane
@@ -180,7 +207,7 @@ pub fn match_snapshot(snap: &HerdrSnapshot, d: &DesiredRuntime) -> Matches {
         let Some(pid) = bound_pane_claim(c, &snap.incarnation) else {
             continue;
         };
-        let Some(loc) = locs.get(pid) else {
+        let Some(loc) = idx.pane(pid) else {
             continue;
         };
         if m.panes.contains_key(pid) {
@@ -205,7 +232,7 @@ pub fn match_snapshot(snap: &HerdrSnapshot, d: &DesiredRuntime) -> Matches {
             // incarnation. Absent -> no link and no vote (Unknown).
             Some(b) if b.tab_id.is_some() => {
                 if let Some(tid) = b.tab_id.as_ref()
-                    && find_tab(snap, tid).is_some()
+                    && idx.tab(tid).is_some()
                     && !m.tabs.contains_key(tid)
                 {
                     m.link_tab(tid, sid);
@@ -217,7 +244,7 @@ pub fn match_snapshot(snap: &HerdrSnapshot, d: &DesiredRuntime) -> Matches {
     for sid in need_containment {
         let mut votes: BTreeMap<HerdrTabId, usize> = BTreeMap::new();
         for (cid, _) in d.clones.iter().filter(|(_, c)| &c.seat == sid) {
-            if let Some(loc) = m.clone_pane.get(cid).and_then(|p| locs.get(p)) {
+            if let Some(loc) = m.clone_pane.get(cid).and_then(|p| idx.pane(p)) {
                 *votes.entry(loc.tab.id.clone()).or_default() += 1;
             }
         }
@@ -254,7 +281,7 @@ pub fn match_snapshot(snap: &HerdrSnapshot, d: &DesiredRuntime) -> Matches {
             // As for tabs: a bound workspace id links by equality in any incarnation; absent -> Unknown.
             Some(b) if b.workspace_id.is_some() => {
                 if let Some(wid) = b.workspace_id.as_ref()
-                    && find_ws(snap, wid).is_some()
+                    && idx.ws(wid).is_some()
                     && !m.workspaces.contains_key(wid)
                 {
                     m.link_ws(wid, tid);
@@ -270,7 +297,7 @@ pub fn match_snapshot(snap: &HerdrSnapshot, d: &DesiredRuntime) -> Matches {
             if !in_ts {
                 continue;
             }
-            if let Some(loc) = m.clone_pane.get(cid).and_then(|p| locs.get(p)) {
+            if let Some(loc) = m.clone_pane.get(cid).and_then(|p| idx.pane(p)) {
                 *votes.entry(loc.ws.id.clone()).or_default() += 1;
             }
         }

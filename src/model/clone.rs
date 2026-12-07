@@ -280,6 +280,15 @@ impl CloneRecord {
             Some(SeatIntent::Finalize { .. } | SeatIntent::ReleaseKey { .. })
         )
     }
+
+    /// Native session id of the clone's current occupant, if any.
+    pub fn occupant_native_id(&self) -> Option<&str> {
+        let occ = self.occupant.as_ref()?;
+        self.sessions
+            .iter()
+            .find(|s| s.id == occ.native_session)
+            .map(|s| s.native_session_id.as_str())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

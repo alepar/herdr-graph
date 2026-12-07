@@ -22,13 +22,14 @@ use crate::plan::core_kinds::{
     Acc, absent, basename, do_retire_seat, mm, read_seat, read_ts, seat_slug_for, write_action,
 };
 use crate::ports::store::{RepoPath, StoreError};
+use crate::reconcile::bookkeeping::{
+    bookkeeping_request, edit, edit_if, gone, parse, serialize_args, with_runtime,
+};
 use crate::store::record::read_toml;
 use crate::store::slug::unique_slug;
-use crate::store::{Record, TreeRead, layout};
-use crate::writer::{Applied, Mutation, MutationCx, MutationError, MutationRegistry, Reject};
-use serde::Deserialize;
-use serde::de::DeserializeOwned;
-use serde_json::json;
+use crate::store::{TreeRead, layout};
+use crate::writer::{Applied, Mutation, MutationCx, MutationError, MutationRegistry};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -76,9 +77,15 @@ pub fn cascade_request_with(
     survived: &[CloneId],
     at: Timestamp,
 ) -> ChangeRequest {
-    observed(
-        json!({ "sub": "cascade", "rule": rule.as_str(), "retire": retire, "survived": survived, "at": at }),
-    )
+    observed(serialize_args(
+        "cascade",
+        &CascadeArgs {
+            rule: rule.as_str().to_owned(),
+            retire: retire.to_vec(),
+            survived: survived.to_vec(),
+            at: Some(at),
+        },
+    ))
 }
 
 /// The planned session ends that the committed `tree` shows as ended: the cascade decides at apply time which
@@ -114,9 +121,15 @@ pub fn rename_request(
     observed_at: Timestamp,
     event_at: Option<Timestamp>,
 ) -> ChangeRequest {
-    observed(
-        json!({ "sub": "rename", "object": object, "new": new, "observed_at": observed_at, "event_at": event_at }),
-    )
+    observed(serialize_args(
+        "rename",
+        &RenameArgs {
+            object: object.clone(),
+            new: new.to_owned(),
+            observed_at,
+            event_at,
+        },
+    ))
 }
 
 /// End the clone's current occupancy and/or start a new one from `start`.
@@ -126,11 +139,18 @@ pub fn occupancy_request(
     start: Option<&SessionCapture>,
     at: Timestamp,
 ) -> ChangeRequest {
-    observed(json!({
-        "sub": "occupancy", "clone": clone, "at": at,
-        "end": end.map(|reason| json!({ "reason": reason, "at": at })),
-        "start": start,
-    }))
+    observed(serialize_args(
+        "occupancy",
+        &OccupancyArgs {
+            clone: clone.clone(),
+            end: end.map(|reason| EndArg {
+                reason,
+                at: Some(at),
+            }),
+            start: start.cloned(),
+            at: Some(at),
+        },
+    ))
 }
 
 pub fn move_request(
@@ -149,58 +169,41 @@ pub fn move_request_following(
     seat_moved_out: Option<&SeatId>,
     seat_follow: Option<&Binding>,
 ) -> ChangeRequest {
-    observed(json!({
-        "sub": "move", "clone": clone, "binding": binding, "seat_moved_out": seat_moved_out,
-        "seat_follow": seat_follow,
-    }))
+    observed(serialize_args(
+        "move",
+        &MoveArgs {
+            clone: clone.cloned(),
+            binding: binding.cloned(),
+            seat_moved_out: seat_moved_out.cloned(),
+            seat_follow: seat_follow.cloned(),
+        },
+    ))
 }
 
 /// `bookkeeping.seat_fact`: SeatObservation's committed read of a clone's threads seat.
 pub fn seat_fact_request(clone: &CloneId, fact: &SeatFact) -> ChangeRequest {
-    ChangeRequest {
-        kind: RequestKind::Bookkeeping,
-        args: json!({ "sub": "seat_fact", "clone": clone, "fact": fact }),
-        relied_on: vec![],
-        requester: Requester::default(),
-        supersedes: None,
-        confirmed: None,
-    }
+    bookkeeping_request(serialize_args(
+        "seat_fact",
+        &SeatFactArgs {
+            clone: clone.clone(),
+            fact: fact.clone(),
+        },
+    ))
 }
 
 pub fn availability_request(object: &AnyId, availability: Availability) -> ChangeRequest {
-    observed(json!({ "sub": "availability", "object": object, "availability": availability }))
+    observed(serialize_args(
+        "availability",
+        &AvailabilityArgs {
+            object: object.clone(),
+            availability,
+        },
+    ))
 }
 
 // ---------------------------------------------------------------------------------------------
 // shared helpers
 // ---------------------------------------------------------------------------------------------
-
-fn parse<T: DeserializeOwned>(cx: &MutationCx<'_>) -> Result<T, MutationError> {
-    serde_json::from_value(cx.request.args.clone()).map_err(|e| MutationError::Bug(e.to_string()))
-}
-
-fn gone(object: &AnyId) -> MutationError {
-    MutationError::Reject(Reject {
-        reason: "object_missing".into(),
-        explanation: format!("{object} does not exist at the committed head"),
-        current_revs: vec![],
-    })
-}
-
-fn edit<R: Record>(
-    cx: &mut MutationCx<'_>,
-    object: &AnyId,
-    f: impl FnOnce(&mut R, &MutationCx<'_>) -> Result<(), MutationError>,
-) -> Result<(), MutationError> {
-    let loc = cx.tree.locate(object)?.ok_or_else(|| gone(object))?;
-    let mut rec: R = cx
-        .tree
-        .read_record(&loc.record_path)?
-        .ok_or_else(|| gone(object))?;
-    f(&mut rec, cx)?;
-    cx.tree.put_record(loc.record_path, &mut rec)?;
-    Ok(())
-}
 
 /// Close the clone's current occupancy; false when it had none.
 fn end_occupant(rec: &mut CloneRecord, reason: SessionEndReason, at: Timestamp) -> bool {
@@ -220,7 +223,7 @@ fn end_occupant(rec: &mut CloneRecord, reason: SessionEndReason, at: Timestamp) 
 // observed.cascade
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct CascadeArgs {
     rule: String,
     retire: Vec<AnyId>,
@@ -499,7 +502,7 @@ impl Mutation for CascadeMutation {
 // observed.rename
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct RenameArgs {
     object: AnyId,
     new: String,
@@ -613,14 +616,14 @@ impl Mutation for RenameMutation {
 // observed.occupancy
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct EndArg {
     reason: SessionEndReason,
     #[serde(default)]
     at: Option<Timestamp>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct OccupancyArgs {
     clone: CloneId,
     #[serde(default)]
@@ -670,12 +673,9 @@ impl Mutation for OccupancyMutation {
             if let Some(cap) = &a.start
                 && rec.lifecycle == CloneLifecycle::Active
             {
-                let current = rec
-                    .occupant
-                    .as_ref()
-                    .and_then(|o| rec.sessions.iter().find(|s| s.id == o.native_session))
-                    .map(|s| s.native_session_id.clone());
-                if current.as_deref() != Some(cap.native_session_id.as_str()) {
+                let current_differs =
+                    rec.occupant_native_id() != Some(cap.native_session_id.as_str());
+                if current_differs {
                     end_occupant(rec, SessionEndReason::SessionChanged, at);
                     let ns = NativeSession {
                         id: NsId::new(),
@@ -710,7 +710,7 @@ impl Mutation for OccupancyMutation {
 // observed.move
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct MoveArgs {
     #[serde(default)]
     clone: Option<CloneId>,
@@ -730,20 +730,12 @@ impl Mutation for MoveMutation {
         let mut parts = Vec::new();
         // A survived clone whose cascade retired it in the same step (any seat but the node manager) stays as the
         // cascade left it.
-        let retired = match &a.clone {
-            Some(c) => {
-                let loc = cx
-                    .tree
-                    .locate(&c.to_any())?
-                    .ok_or_else(|| gone(&c.to_any()))?;
-                cx.tree
-                    .read_record::<CloneRecord>(&loc.record_path)?
-                    .is_some_and(|r| r.lifecycle == CloneLifecycle::Retired)
-            }
-            None => false,
-        };
-        if let Some(c) = a.clone.as_ref().filter(|_| !retired) {
-            edit::<CloneRecord>(cx, &c.to_any(), |rec, cx| {
+        if let Some(c) = &a.clone {
+            let mut moved = false;
+            edit_if::<CloneRecord>(cx, &c.to_any(), |rec, cx| {
+                if rec.lifecycle == CloneLifecycle::Retired {
+                    return Ok(false);
+                }
                 rec.reload_required = true;
                 match &a.binding {
                     Some(b) => {
@@ -756,9 +748,12 @@ impl Mutation for MoveMutation {
                     }
                 }
                 rec.runtime.observed_at = Some(cx.now);
-                Ok(())
+                moved = true;
+                Ok(true)
             })?;
-            parts.push(format!("clone {c} moved"));
+            if moved {
+                parts.push(format!("clone {c} moved"));
+            }
         }
         if let Some(s) = &a.seat_moved_out {
             // Spec §4.9 B11: the node manager follows an observed move. When its surviving panes share one tab no
@@ -803,7 +798,7 @@ impl Mutation for MoveMutation {
 // observed.availability
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct AvailabilityArgs {
     object: AnyId,
     availability: Availability,
@@ -814,32 +809,13 @@ struct AvailabilityMutation;
 impl Mutation for AvailabilityMutation {
     fn apply(&self, cx: &mut MutationCx<'_>) -> Result<Applied, MutationError> {
         let a: AvailabilityArgs = parse(cx)?;
-        let set = |rt: &mut crate::model::common::Runtime, cx: &MutationCx<'_>| {
+        with_runtime(cx, &a.object, None, |rt, cx| {
             rt.availability = a.availability;
             if a.availability == Availability::Absent {
                 rt.bound = None;
             }
             rt.observed_at = Some(cx.now);
-        };
-        match a.object.kind() {
-            IdKind::Teamspace => edit::<TeamspaceRecord>(cx, &a.object, |r, cx| {
-                set(&mut r.runtime, cx);
-                Ok(())
-            })?,
-            IdKind::Seat => edit::<SeatRecord>(cx, &a.object, |r, cx| {
-                set(&mut r.runtime, cx);
-                Ok(())
-            })?,
-            IdKind::Clone => edit::<CloneRecord>(cx, &a.object, |r, cx| {
-                set(&mut r.runtime, cx);
-                Ok(())
-            })?,
-            other => {
-                return Err(MutationError::Bug(format!(
-                    "{other:?} objects have no runtime"
-                )));
-            }
-        }
+        })?;
         Ok(Applied {
             summary: format!("{} is {:?}", a.object, a.availability),
             action: None,
@@ -851,7 +827,7 @@ impl Mutation for AvailabilityMutation {
 // bookkeeping.seat_fact
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct SeatFactArgs {
     clone: CloneId,
     fact: SeatFact,
@@ -862,17 +838,15 @@ struct SeatFactMutation;
 impl Mutation for SeatFactMutation {
     fn apply(&self, cx: &mut MutationCx<'_>) -> Result<Applied, MutationError> {
         let a: SeatFactArgs = parse(cx)?;
-        let any = a.clone.to_any();
-        let loc = cx.tree.locate(&any)?.ok_or_else(|| gone(&any))?;
-        let mut rec: CloneRecord = cx
-            .tree
-            .read_record(&loc.record_path)?
-            .ok_or_else(|| gone(&any))?;
-        // Idempotent: an equal fact is not rewritten.
-        if rec.seat_fact.as_ref() != Some(&a.fact) {
-            rec.seat_fact = Some(a.fact);
-            cx.tree.put_record(loc.record_path, &mut rec)?;
-        }
+        edit_if::<CloneRecord>(cx, &a.clone.to_any(), |rec, _| {
+            // Idempotent: an equal fact is not rewritten.
+            if rec.seat_fact.as_ref() != Some(&a.fact) {
+                rec.seat_fact = Some(a.fact);
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })?;
         Ok(Applied {
             summary: format!("seat fact {}", a.clone),
             action: None,

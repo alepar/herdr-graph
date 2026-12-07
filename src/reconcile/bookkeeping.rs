@@ -9,21 +9,21 @@ use crate::model::{AnyId, IdKind};
 use crate::ports::writer::{Writer, WriterError};
 use crate::store::Record;
 use crate::writer::{Applied, Mutation, MutationCx, MutationError, MutationRegistry, Reject};
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 pub const BINDING_KEY: &str = "bookkeeping.binding";
 pub const RUNTIME_KEY: &str = "bookkeeping.runtime";
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct BindingArgs {
     object: AnyId,
     binding: Binding,
     availability: Availability,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct RuntimeArgs {
     object: AnyId,
     availability: Availability,
@@ -35,11 +35,11 @@ fn bug(e: impl std::fmt::Display) -> MutationError {
     MutationError::Bug(e.to_string())
 }
 
-fn parse<T: DeserializeOwned>(cx: &MutationCx<'_>) -> Result<T, MutationError> {
+pub(crate) fn parse<T: DeserializeOwned>(cx: &MutationCx<'_>) -> Result<T, MutationError> {
     serde_json::from_value(cx.request.args.clone()).map_err(bug)
 }
 
-fn gone(object: &AnyId) -> MutationError {
+pub(crate) fn gone(object: &AnyId) -> MutationError {
     MutationError::Reject(Reject {
         reason: "object_missing".into(),
         explanation: format!("{object} does not exist at the committed head"),
@@ -47,24 +47,37 @@ fn gone(object: &AnyId) -> MutationError {
     })
 }
 
-/// Read the record of `object`, let `f` edit it, write it back (rev bumped by the overlay).
-fn edit<R: Record>(
+/// Read the record of `object`, let `f` inspect/edit it, and write it back only when `f` returns `Ok(true)`.
+pub(crate) fn edit_if<R: Record>(
     cx: &mut MutationCx<'_>,
     object: &AnyId,
-    f: impl FnOnce(&mut R, &mut MutationCx<'_>) -> Result<(), MutationError>,
+    f: impl FnOnce(&mut R, &mut MutationCx<'_>) -> Result<bool, MutationError>,
 ) -> Result<(), MutationError> {
     let loc = cx.tree.locate(object)?.ok_or_else(|| gone(object))?;
     let mut rec: R = cx
         .tree
         .read_record(&loc.record_path)?
         .ok_or_else(|| gone(object))?;
-    f(&mut rec, cx)?;
-    cx.tree.put_record(loc.record_path, &mut rec)?;
+    if f(&mut rec, cx)? {
+        cx.tree.put_record(loc.record_path, &mut rec)?;
+    }
     Ok(())
 }
 
+/// Read the record of `object`, let `f` edit it, write it back (rev bumped by the overlay).
+pub(crate) fn edit<R: Record>(
+    cx: &mut MutationCx<'_>,
+    object: &AnyId,
+    f: impl FnOnce(&mut R, &mut MutationCx<'_>) -> Result<(), MutationError>,
+) -> Result<(), MutationError> {
+    edit_if(cx, object, |rec, cx| {
+        f(rec, cx)?;
+        Ok(true)
+    })
+}
+
 /// Apply `f` to the `runtime` of a teamspace, seat or clone (the seat flag hook gets the seat record).
-fn with_runtime(
+pub(crate) fn with_runtime(
     cx: &mut MutationCx<'_>,
     object: &AnyId,
     moved_out: Option<bool>,
@@ -127,7 +140,15 @@ pub fn register_mutations(reg: &mut MutationRegistry) {
     reg.register(RUNTIME_KEY, Arc::new(SetRuntime));
 }
 
-fn request(args: serde_json::Value) -> ChangeRequest {
+pub(crate) fn serialize_args<T: Serialize>(sub: &str, args: &T) -> serde_json::Value {
+    let mut v = serde_json::to_value(args).expect("mutation args serialize to JSON");
+    v.as_object_mut()
+        .expect("mutation args serialize to JSON object")
+        .insert("sub".to_owned(), serde_json::Value::String(sub.to_owned()));
+    v
+}
+
+pub(crate) fn bookkeeping_request(args: serde_json::Value) -> ChangeRequest {
     ChangeRequest {
         kind: RequestKind::Bookkeeping,
         args,
@@ -138,6 +159,21 @@ fn request(args: serde_json::Value) -> ChangeRequest {
     }
 }
 
+pub(crate) fn binding_request(
+    object: &AnyId,
+    binding: &Binding,
+    availability: Availability,
+) -> ChangeRequest {
+    bookkeeping_request(serialize_args(
+        "binding",
+        &BindingArgs {
+            object: object.clone(),
+            binding: binding.clone(),
+            availability,
+        },
+    ))
+}
+
 /// Admit a binding write-back for `object`.
 pub fn admit_binding(
     writer: &dyn Writer,
@@ -146,9 +182,7 @@ pub fn admit_binding(
     availability: Availability,
 ) -> Result<(), WriterError> {
     writer
-        .admit(request(serde_json::json!({
-            "sub": "binding", "object": object, "binding": binding, "availability": availability,
-        })))
+        .admit(binding_request(object, binding, availability))
         .map(|_| ())
 }
 
@@ -160,8 +194,13 @@ pub fn admit_runtime(
     moved_out: Option<bool>,
 ) -> Result<(), WriterError> {
     writer
-        .admit(request(serde_json::json!({
-            "sub": "runtime", "object": object, "availability": availability, "moved_out": moved_out,
-        })))
+        .admit(bookkeeping_request(serialize_args(
+            "runtime",
+            &RuntimeArgs {
+                object: object.clone(),
+                availability,
+                moved_out,
+            },
+        )))
         .map(|_| ())
 }

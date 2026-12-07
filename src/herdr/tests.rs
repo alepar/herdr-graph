@@ -1450,3 +1450,41 @@ fn armed_unit_tests_panic_on_real_herdr_socket() {
         "constructing a client for the user's live socket must trip the armed tripwire"
     );
 }
+
+#[tokio::test]
+async fn fake_start_agent_validates_and_records_env_and_close_clears_agent_name() {
+    let fake = FakeHerdr::new();
+    let made = fake.create_workspace(ws_req("ws")).await.unwrap();
+    let p = made.pane.unwrap();
+    let bad = fake
+        .start_agent(StartAgent {
+            pane: p.clone(),
+            kind: "claude".into(),
+            args: vec![],
+            env: vec![("BAD=NAME".into(), "1".into())],
+        })
+        .await
+        .unwrap();
+    assert!(matches!(bad, StartOutcome::NeedsRevision { .. }));
+    assert_eq!(fake.agent(&p).await.unwrap(), None);
+
+    let ok = fake
+        .start_agent(StartAgent {
+            pane: p.clone(),
+            kind: "claude".into(),
+            args: vec![],
+            env: vec![("HERDR_GRAPH_CLONE".into(), "cl_1".into())],
+        })
+        .await
+        .unwrap();
+    assert_eq!(ok, StartOutcome::Started);
+    assert_eq!(
+        fake.agent_env(&p),
+        Some(vec![("HERDR_GRAPH_CLONE".into(), "cl_1".into())])
+    );
+    assert!(fake.agent_names().contains_key(&p));
+
+    fake.close_pane(&p).await.unwrap();
+    assert!(!fake.agent_names().contains_key(&p));
+    assert_eq!(fake.agent_env(&p), None);
+}

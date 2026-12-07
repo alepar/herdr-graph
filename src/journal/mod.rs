@@ -629,6 +629,16 @@ impl Journal {
         self.effects_where("object_id=?1", &[&o.as_str()])
     }
 
+    /// Effects in `pending`/`done`/`unknown` with non-empty `predicted` and no `pred_used:<id>` meta entry.
+    pub fn unconsumed_prediction_effects(&self) -> Result<Vec<EffectRecord>> {
+        self.effects_where(
+            "status IN ('pending', 'done', 'unknown')
+             AND json_array_length(record_json, '$.predicted') > 0
+             AND NOT EXISTS (SELECT 1 FROM meta WHERE meta.key = 'pred_used:' || effects.effect_id)",
+            &[],
+        )
+    }
+
     pub fn set_effect_status(
         &self,
         id: &EffectId,

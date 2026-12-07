@@ -11,6 +11,13 @@ pub enum Harness {
     Codex,
 }
 
+impl Harness {
+    /// Whether this harness launches an agent process (as opposed to a bare shell).
+    pub fn has_agent(self) -> bool {
+        self != Self::Shell
+    }
+}
+
 /// One step of the exit sequence, executed with `agent.send_keys`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyStep {

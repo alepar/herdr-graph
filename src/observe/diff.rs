@@ -1,15 +1,15 @@
 //! Structural diff (spec §4.3.3): raw elements between two complete snapshots of one incarnation (`diff`),
 //! or between a first snapshot and committed state (`rebind`). Classification against intent and grouping
 //! into cascades happen in `classify`.
-use super::matcher::{Matches, agent_session_id, current_native_id, pane_locs, recorded_cwd};
+use super::matcher::{Matches, SnapshotIndex, agent_session_id, current_native_id, recorded_cwd};
 use super::sessions::{SessionCapture, capture_session};
 use crate::model::common::CloneLifecycle;
 use crate::model::effect::ContainerKind;
-use crate::model::harness::{Harness, SessionIdSource, profile};
+use crate::model::harness::{SessionIdSource, for_agent_kind, profile};
 use crate::model::launch::parse_nonce_label;
 use crate::model::native_session::SessionEndReason;
 use crate::model::{AnyId, CloneId, HerdrPaneId, HerdrTabId};
-use crate::ports::herdr::{HerdrSnapshot, ProcessInfo};
+use crate::ports::herdr::ProcessInfo;
 use crate::reconcile::desired::DesiredRuntime;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -46,9 +46,9 @@ pub enum DiffElement {
     },
 }
 
-pub struct DiffCx<'a> {
+pub(crate) struct DiffCx<'a> {
     pub desired: &'a DesiredRuntime,
-    pub snap: &'a HerdrSnapshot,
+    pub snap: &'a SnapshotIndex<'a>,
     pub matches: &'a Matches,
     pub claude_root: &'a Path,
     pub procs: &'a BTreeMap<HerdrPaneId, ProcessInfo>,
@@ -58,24 +58,16 @@ fn is_nonce(label: &str) -> bool {
     parse_nonce_label(label).is_some()
 }
 
-fn agent_harness(d: &DesiredRuntime, clone: &CloneId, kind: &str) -> Option<Harness> {
-    [Harness::Claude, Harness::Codex]
-        .into_iter()
-        .find(|h| profile(*h).agent_kind == Some(kind))
-        .or_else(|| {
-            d.pane(clone)
-                .map(|p| p.harness)
-                .filter(|h| *h != Harness::Shell)
-        })
-}
-
 /// Panes whose agent has no Herdr session id and whose harness reads it from `process_info` argv: the caller
 /// fetches these before building the diff.
-pub fn needs_process(d: &DesiredRuntime, snap: &HerdrSnapshot, m: &Matches) -> Vec<HerdrPaneId> {
-    let locs = pane_locs(snap);
+pub(crate) fn needs_process(
+    d: &DesiredRuntime,
+    snap: &SnapshotIndex<'_>,
+    m: &Matches,
+) -> Vec<HerdrPaneId> {
     let mut out = Vec::new();
     for (cid, pid) in &m.clone_pane {
-        let (Some(c), Some(loc)) = (d.clones.get(cid), locs.get(pid)) else {
+        let (Some(c), Some(loc)) = (d.clones.get(cid), snap.pane(pid)) else {
             continue;
         };
         let Some(agent) = loc.pane.agent.as_ref() else {
@@ -84,7 +76,9 @@ pub fn needs_process(d: &DesiredRuntime, snap: &HerdrSnapshot, m: &Matches) -> V
         if c.lifecycle != CloneLifecycle::Active || agent_session_id(loc.pane).is_some() {
             continue;
         }
-        let argv_source = agent_harness(d, cid, &agent.kind).is_some_and(|h| {
+        let harness = for_agent_kind(&agent.kind)
+            .or_else(|| d.pane(cid).map(|p| p.harness).filter(|h| h.has_agent()));
+        let argv_source = harness.is_some_and(|h| {
             profile(h)
                 .session_id_sources
                 .iter()
@@ -101,10 +95,9 @@ pub fn needs_process(d: &DesiredRuntime, snap: &HerdrSnapshot, m: &Matches) -> V
 /// `gone` is the reason recorded when the agent is missing from a surviving pane.
 fn occupancy(cx: &DiffCx<'_>, gone: SessionEndReason) -> Vec<DiffElement> {
     let d = cx.desired;
-    let locs = pane_locs(cx.snap);
     let mut out = Vec::new();
     for (cid, pid) in &cx.matches.clone_pane {
-        let (Some(c), Some(loc)) = (d.clones.get(cid), locs.get(pid)) else {
+        let (Some(c), Some(loc)) = (d.clones.get(cid), cx.snap.pane(pid)) else {
             continue;
         };
         if c.lifecycle != CloneLifecycle::Active {
@@ -119,7 +112,9 @@ fn occupancy(cx: &DiffCx<'_>, gone: SessionEndReason) -> Vec<DiffElement> {
                 reason: gone,
             }),
             (occupant, Some(agent)) => {
-                let Some(h) = agent_harness(d, cid, &agent.kind) else {
+                let Some(h) = for_agent_kind(&agent.kind)
+                    .or_else(|| d.pane(cid).map(|p| p.harness).filter(|h| h.has_agent()))
+                else {
                     continue;
                 };
                 let cwd = recorded_cwd(d, c)
@@ -156,12 +151,11 @@ fn occupancy(cx: &DiffCx<'_>, gone: SessionEndReason) -> Vec<DiffElement> {
 
 /// Rebind pass: identity is matched elsewhere; here every matched object's label and occupant are compared
 /// with COMMITTED state (not the baseline), so a rename or agent change during a gap is recorded.
-pub fn rebind(cx: &DiffCx<'_>) -> Vec<DiffElement> {
+pub(crate) fn rebind(cx: &DiffCx<'_>) -> Vec<DiffElement> {
     let d = cx.desired;
-    let locs = pane_locs(cx.snap);
     let mut out = Vec::new();
     for (cid, pid) in &cx.matches.clone_pane {
-        let (Some(c), Some(loc)) = (d.clones.get(cid), locs.get(pid)) else {
+        let (Some(c), Some(loc)) = (d.clones.get(cid), cx.snap.pane(pid)) else {
             continue;
         };
         if c.lifecycle != CloneLifecycle::Active {
@@ -179,8 +173,7 @@ pub fn rebind(cx: &DiffCx<'_>) -> Vec<DiffElement> {
         }
     }
     for (sid, tid) in &cx.matches.seat_tab {
-        let (Some(s), Some((_, tab))) = (d.seats.get(sid), super::matcher::find_tab(cx.snap, tid))
-        else {
+        let (Some(s), Some((_, tab))) = (d.seats.get(sid), cx.snap.tab(tid)) else {
             continue;
         };
         if tab.label != s.name && !is_nonce(&tab.label) {
@@ -192,10 +185,7 @@ pub fn rebind(cx: &DiffCx<'_>) -> Vec<DiffElement> {
         }
     }
     for (tsid, wid) in &cx.matches.ts_ws {
-        let (Some(t), Some(ws)) = (
-            d.teamspaces.get(tsid),
-            super::matcher::find_ws(cx.snap, wid),
-        ) else {
+        let (Some(t), Some(ws)) = (d.teamspaces.get(tsid), cx.snap.ws(wid)) else {
             continue;
         };
         if ws.label != t.name && !is_nonce(&ws.label) {
@@ -212,7 +202,7 @@ pub fn rebind(cx: &DiffCx<'_>) -> Vec<DiffElement> {
 
 /// Diff of `base` (matched as `mb`) against the new snapshot in `cx`; both are complete snapshots of the
 /// same incarnation.
-pub fn diff(cx: &DiffCx<'_>, base: &HerdrSnapshot, mb: &Matches) -> Vec<DiffElement> {
+pub(crate) fn diff(cx: &DiffCx<'_>, base: &SnapshotIndex<'_>, mb: &Matches) -> Vec<DiffElement> {
     let d = cx.desired;
     let mn = cx.matches;
     let mut out = Vec::new();
@@ -243,13 +233,11 @@ pub fn diff(cx: &DiffCx<'_>, base: &HerdrSnapshot, mb: &Matches) -> Vec<DiffElem
         }
     }
 
-    let locs_b = pane_locs(base);
-    let locs_n = pane_locs(cx.snap);
     for (cid, pb) in &mb.clone_pane {
         let Some(pn) = mn.clone_pane.get(cid) else {
             continue;
         };
-        let (Some(lb), Some(ln)) = (locs_b.get(pb), locs_n.get(pn)) else {
+        let (Some(lb), Some(ln)) = (base.pane(pb), cx.snap.pane(pn)) else {
             continue;
         };
         if lb.tab.id != ln.tab.id {
@@ -282,11 +270,9 @@ pub fn diff(cx: &DiffCx<'_>, base: &HerdrSnapshot, mb: &Matches) -> Vec<DiffElem
         let Some(tb) = mb.seat_tab.get(sid) else {
             continue;
         };
-        let (Some((_, before)), Some((_, now)), Some(s)) = (
-            super::matcher::find_tab(base, tb),
-            super::matcher::find_tab(cx.snap, tn),
-            d.seats.get(sid),
-        ) else {
+        let (Some((_, before)), Some((_, now)), Some(s)) =
+            (base.tab(tb), cx.snap.tab(tn), d.seats.get(sid))
+        else {
             continue;
         };
         if before.label != now.label && now.label != s.name && !is_nonce(&now.label) {
@@ -301,11 +287,9 @@ pub fn diff(cx: &DiffCx<'_>, base: &HerdrSnapshot, mb: &Matches) -> Vec<DiffElem
         let Some(wb) = mb.ts_ws.get(tsid) else {
             continue;
         };
-        let (Some(before), Some(now), Some(t)) = (
-            super::matcher::find_ws(base, wb),
-            super::matcher::find_ws(cx.snap, wn),
-            d.teamspaces.get(tsid),
-        ) else {
+        let (Some(before), Some(now), Some(t)) =
+            (base.ws(wb), cx.snap.ws(wn), d.teamspaces.get(tsid))
+        else {
             continue;
         };
         if before.label != now.label && now.label != t.name && !is_nonce(&now.label) {

@@ -28,7 +28,8 @@ use crate::ports::herdr::HerdrSnapshot;
 use crate::ports::store::StoreError;
 use crate::ports::threads::*;
 use crate::reconcile::planner::{
-    incarnation_changed_at, rebind_refused_in, rebind_refused_key, threads_answered_key,
+    RebindRefusal, incarnation_changed_at, rebind_refused_in, rebind_refused_key,
+    threads_answered_key,
 };
 use crate::reconcile::{DiffCx, EffectExecutor, EffectSource, ExecCx, ExecOutcome, PlannedEffect};
 use crate::store::layout;
@@ -478,7 +479,7 @@ fn awaiting_restart_answer(journal: &Journal, c: &CloneRecord) -> bool {
             .ok()
             .map(|t| t.to_utc())
     };
-    let Some(changed) = parse(journal.meta_get("incarnation:changed_at").ok().flatten()) else {
+    let Some(changed) = incarnation_changed_at(journal) else {
         return false;
     };
     let answered = parse(
@@ -1918,13 +1919,13 @@ impl ThreadsExecutor {
             } => ExecOutcome::Transient(format!("rebind refused: {reason:?}").to_lowercase()),
             SeatRestoreOutcome::Refused { reason, .. } => {
                 if rebind_refused_in(&self.journal, &clone.id, incarnation).is_none() {
-                    let value = serde_json::json!({
-                        "incarnation": incarnation.to_rfc3339(),
-                        "reason": reason,
-                    });
-                    if let Err(err) = self
-                        .journal
-                        .meta_set(&rebind_refused_key(&clone.id), &value.to_string())
+                    let value = RebindRefusal {
+                        incarnation: incarnation.to_rfc3339(),
+                        reason: reason.as_str().to_owned(),
+                    };
+                    if let Ok(raw) = serde_json::to_string(&value)
+                        && let Err(err) =
+                            self.journal.meta_set(&rebind_refused_key(&clone.id), &raw)
                     {
                         return ExecOutcome::Transient(format!("rebind_refused write: {err}"));
                     }

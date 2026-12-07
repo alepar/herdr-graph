@@ -132,16 +132,32 @@ pub fn observe(
     m: &mut Matches,
     now: Timestamp,
 ) -> SeatOutcome {
+    let seated = seated_clones(d);
+    observe_seated(d, &seated, read, live, bare, changed_at, lost, m, now)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn observe_seated(
+    d: &DesiredRuntime,
+    seated: &[(CloneId, ThreadsSeatRef)],
+    read: &ThreadsRead,
+    live: &BTreeSet<HerdrPaneId>,
+    bare: &BTreeSet<HerdrPaneId>,
+    changed_at: Option<Timestamp>,
+    lost: &BTreeSet<ThreadsSeatRef>,
+    m: &mut Matches,
+    now: Timestamp,
+) -> SeatOutcome {
     let mut out = SeatOutcome::default();
     let ThreadsRead::Statuses(statuses) = read else {
         return out;
     };
     let mut resolved: Vec<(CloneId, HerdrPaneId)> = Vec::new();
     let mut unresolved: Vec<CloneId> = Vec::new();
-    for (clone, seat) in seated_clones(d) {
-        let Some(status) = statuses.get(&seat) else {
-            if lost.contains(&seat) {
-                unbind(m, &mut out, &clone);
+    for (clone, seat) in seated {
+        let Some(status) = statuses.get(seat) else {
+            if lost.contains(seat) {
+                unbind(m, &mut out, clone);
             }
             continue;
         };
@@ -156,27 +172,27 @@ pub fn observe(
         match status {
             SeatStatus::Resolved { pane } => {
                 if live.contains(pane) {
-                    resolved.push((clone, pane.clone()));
+                    resolved.push((clone.clone(), pane.clone()));
                 }
             }
             SeatStatus::Unresolved => {
-                unbind(m, &mut out, &clone);
-                unresolved.push(clone);
+                unbind(m, &mut out, clone);
+                unresolved.push(clone.clone());
             }
             SeatStatus::Retired { .. } => {
                 let pending_restore = matches!(
-                    d.clones.get(&clone).and_then(|c| c.seat_intent.as_ref()),
+                    d.clones.get(clone).and_then(|c| c.seat_intent.as_ref()),
                     Some(SeatIntent::Restore {
                         threads_done: false,
                         ..
                     })
                 );
                 if !pending_restore {
-                    unbind(m, &mut out, &clone);
-                    out.retire.push(clone);
+                    unbind(m, &mut out, clone);
+                    out.retire.push(clone.clone());
                 }
             }
-            SeatStatus::KeyConflict { .. } => unbind(m, &mut out, &clone),
+            SeatStatus::KeyConflict { .. } => unbind(m, &mut out, clone),
         }
     }
     for (clone, pane) in resolved {

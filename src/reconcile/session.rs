@@ -164,154 +164,152 @@ pub async fn advance_replacement(
         since: now,
         had_agent: false,
     });
-    if let ReplacePhase::Starting { .. } = state {
-        // A start was dispatched and its outcome is unknown: an agent on the pane means it went through; a bare
-        // shell means it never happened; anything else is the new agent coming up.
-        match herdr.agent(pane).await {
-            Ok(Some(_)) => return ExecOutcome::Done,
-            Ok(None) => {}
-            Err(e) => return transient_or_failed(e),
-        }
-        return match herdr.process_info(pane).await {
-            Ok(p) if p.is_shell => start(herdr, journal, effect, pane, to, now).await,
-            Ok(_) => ExecOutcome::DeferredUntil(
-                recheck_at(cfg, now, &[]),
-                "waiting for the started agent to appear".into(),
-            ),
-            Err(e) => transient_or_failed(e),
-        };
-    }
-    if let ReplacePhase::WaitingIdle {
-        since,
-        had_agent: seen,
-    } = state
-    {
-        // 1. Idle gate: never interrupt a working agent.
-        let mut had_agent = seen;
-        match herdr.agent(pane).await {
-            Ok(None) => {}
-            Ok(Some(a)) if matches!(a.status, AgentStatus::Idle | AgentStatus::Done) => {
-                had_agent = true
+    match state {
+        ReplacePhase::Starting { .. } => {
+            // A start was dispatched and its outcome is unknown: an agent on the pane means it went through; a bare
+            // shell means it never happened; anything else is the new agent coming up.
+            match herdr.agent(pane).await {
+                Ok(Some(_)) => return ExecOutcome::Done,
+                Ok(None) => {}
+                Err(e) => return transient_or_failed(e),
             }
-            Ok(Some(_)) => {
-                if elapsed(now, since, cfg.idle_timeout) {
-                    clear(journal, effect);
-                    return ExecOutcome::NeedsRevision("occupant busy".into());
+            match herdr.process_info(pane).await {
+                Ok(p) if p.is_shell => start(herdr, journal, effect, pane, to, now).await,
+                Ok(_) => ExecOutcome::DeferredUntil(
+                    recheck_at(cfg, now, &[]),
+                    "waiting for the started agent to appear".into(),
+                ),
+                Err(e) => transient_or_failed(e),
+            }
+        }
+        ReplacePhase::WaitingIdle {
+            since,
+            had_agent: seen,
+        } => {
+            // 1. Idle gate: never interrupt a working agent.
+            let mut had_agent = seen;
+            match herdr.agent(pane).await {
+                Ok(None) => {}
+                Ok(Some(a)) if matches!(a.status, AgentStatus::Idle | AgentStatus::Done) => {
+                    had_agent = true
+                }
+                Ok(Some(_)) => {
+                    if elapsed(now, since, cfg.idle_timeout) {
+                        clear(journal, effect);
+                        return ExecOutcome::NeedsRevision("occupant busy".into());
+                    }
+                    save(
+                        journal,
+                        effect,
+                        &ReplacePhase::WaitingIdle {
+                            since,
+                            had_agent: true,
+                        },
+                    );
+                    let at = recheck_at(cfg, now, &[since + dur(cfg.idle_timeout)]);
+                    return ExecOutcome::DeferredUntil(
+                        at,
+                        "waiting for the occupant to go idle".into(),
+                    );
+                }
+                Err(e) => return transient_or_failed(e),
+            }
+            // 2. Exit sequence, unless the pane is already back at the shell (a retry after a transient start failure).
+            match herdr.process_info(pane).await {
+                Ok(p) if p.is_shell && !had_agent => {
+                    return start(herdr, journal, effect, pane, to, now).await;
+                }
+                Ok(_) => {}
+                Err(e) => return transient_or_failed(e),
+            }
+            let seq = profile(from).exit;
+            for step in seq.iter().flat_map(|s| s.steps.iter().copied()) {
+                if let Err(e) = herdr.send_keys(pane, &key_input(step)).await {
+                    return transient_or_failed(e);
+                }
+            }
+            save(
+                journal,
+                effect,
+                &ReplacePhase::Exiting {
+                    since: now,
+                    fallback_sent: false,
+                    fallback_at: None,
+                },
+            );
+            match herdr.process_info(pane).await {
+                Ok(p) if p.is_shell => start(herdr, journal, effect, pane, to, now).await,
+                Ok(_) => {
+                    let mut deadlines = vec![now + dur(cfg.exit_timeout)];
+                    if profile(from)
+                        .exit
+                        .and_then(|s| s.if_still_running)
+                        .is_some()
+                    {
+                        deadlines.push(now + dur(cfg.exit_followup));
+                    }
+                    ExecOutcome::DeferredUntil(
+                        recheck_at(cfg, now, &deadlines),
+                        "waiting for the occupant to exit".into(),
+                    )
+                }
+                Err(e) => transient_or_failed(e),
+            }
+        }
+        ReplacePhase::Exiting {
+            since,
+            fallback_sent,
+            fallback_at,
+        } => {
+            // 3. Wait for the shell; after a short while send the fallback if the agent is still there.
+            match herdr.process_info(pane).await {
+                Ok(p) if p.is_shell => return start(herdr, journal, effect, pane, to, now).await,
+                Ok(_) => {}
+                Err(e) => return transient_or_failed(e),
+            }
+            // The follow-up goes out before the timeout is judged, so a late step never skips it.
+            let fallback = profile(from).exit.and_then(|s| s.if_still_running);
+            if let Some(step) = fallback
+                && !fallback_sent
+                && elapsed(now, since, cfg.exit_followup)
+            {
+                if let Err(e) = herdr.send_keys(pane, &key_input(step)).await {
+                    return transient_or_failed(e);
                 }
                 save(
                     journal,
                     effect,
-                    &ReplacePhase::WaitingIdle {
+                    &ReplacePhase::Exiting {
                         since,
-                        had_agent: true,
+                        fallback_sent: true,
+                        fallback_at: Some(now),
                     },
                 );
-                let at = recheck_at(cfg, now, &[since + dur(cfg.idle_timeout)]);
-                return ExecOutcome::DeferredUntil(
-                    at,
-                    "waiting for the occupant to go idle".into(),
+                let at = recheck_at(
+                    cfg,
+                    now,
+                    &[now + dur(cfg.exit_followup), since + dur(cfg.exit_timeout)],
                 );
+                return ExecOutcome::DeferredUntil(at, "waiting for the occupant to exit".into());
             }
-            Err(e) => return transient_or_failed(e),
-        }
-        // 2. Exit sequence, unless the pane is already back at the shell (a retry after a transient start failure).
-        match herdr.process_info(pane).await {
-            Ok(p) if p.is_shell && !had_agent => {
-                return start(herdr, journal, effect, pane, to, now).await;
+            let followup_settled = fallback.is_none()
+                || !fallback_sent
+                || fallback_at.is_none_or(|f| elapsed(now, f, cfg.exit_followup));
+            if elapsed(now, since, cfg.exit_timeout) && followup_settled {
+                clear(journal, effect);
+                return ExecOutcome::NeedsRevision("occupant did not exit".into());
             }
-            Ok(_) => {}
-            Err(e) => return transient_or_failed(e),
-        }
-        let seq = profile(from).exit;
-        for step in seq.iter().flat_map(|s| s.steps.iter().copied()) {
-            if let Err(e) = herdr.send_keys(pane, &key_input(step)).await {
-                return transient_or_failed(e);
+            let mut deadlines = vec![since + dur(cfg.exit_timeout)];
+            if fallback.is_some() && !fallback_sent {
+                deadlines.push(since + dur(cfg.exit_followup));
             }
-        }
-        save(
-            journal,
-            effect,
-            &ReplacePhase::Exiting {
-                since: now,
-                fallback_sent: false,
-                fallback_at: None,
-            },
-        );
-        return match herdr.process_info(pane).await {
-            Ok(p) if p.is_shell => start(herdr, journal, effect, pane, to, now).await,
-            Ok(_) => {
-                let mut deadlines = vec![now + dur(cfg.exit_timeout)];
-                if profile(from)
-                    .exit
-                    .and_then(|s| s.if_still_running)
-                    .is_some()
-                {
-                    deadlines.push(now + dur(cfg.exit_followup));
-                }
-                ExecOutcome::DeferredUntil(
-                    recheck_at(cfg, now, &deadlines),
-                    "waiting for the occupant to exit".into(),
-                )
+            if fallback_sent && let Some(f) = fallback_at {
+                deadlines.push(f + dur(cfg.exit_followup));
             }
-            Err(e) => transient_or_failed(e),
-        };
-    }
-
-    // 3. Wait for the shell; after a short while send the fallback if the agent is still there.
-    let ReplacePhase::Exiting {
-        since,
-        fallback_sent,
-        fallback_at,
-    } = state
-    else {
-        unreachable!("WaitingIdle handled above")
-    };
-    match herdr.process_info(pane).await {
-        Ok(p) if p.is_shell => return start(herdr, journal, effect, pane, to, now).await,
-        Ok(_) => {}
-        Err(e) => return transient_or_failed(e),
-    }
-    // The follow-up goes out before the timeout is judged, so a late step never skips it.
-    let fallback = profile(from).exit.and_then(|s| s.if_still_running);
-    if let Some(step) = fallback
-        && !fallback_sent
-        && elapsed(now, since, cfg.exit_followup)
-    {
-        if let Err(e) = herdr.send_keys(pane, &key_input(step)).await {
-            return transient_or_failed(e);
+            ExecOutcome::DeferredUntil(
+                recheck_at(cfg, now, &deadlines),
+                "waiting for the occupant to exit".into(),
+            )
         }
-        save(
-            journal,
-            effect,
-            &ReplacePhase::Exiting {
-                since,
-                fallback_sent: true,
-                fallback_at: Some(now),
-            },
-        );
-        let at = recheck_at(
-            cfg,
-            now,
-            &[now + dur(cfg.exit_followup), since + dur(cfg.exit_timeout)],
-        );
-        return ExecOutcome::DeferredUntil(at, "waiting for the occupant to exit".into());
     }
-    let followup_settled = fallback.is_none()
-        || !fallback_sent
-        || fallback_at.is_none_or(|f| elapsed(now, f, cfg.exit_followup));
-    if elapsed(now, since, cfg.exit_timeout) && followup_settled {
-        clear(journal, effect);
-        return ExecOutcome::NeedsRevision("occupant did not exit".into());
-    }
-    let mut deadlines = vec![since + dur(cfg.exit_timeout)];
-    if fallback.is_some() && !fallback_sent {
-        deadlines.push(since + dur(cfg.exit_followup));
-    }
-    if fallback_sent && let Some(f) = fallback_at {
-        deadlines.push(f + dur(cfg.exit_followup));
-    }
-    ExecOutcome::DeferredUntil(
-        recheck_at(cfg, now, &deadlines),
-        "waiting for the occupant to exit".into(),
-    )
 }

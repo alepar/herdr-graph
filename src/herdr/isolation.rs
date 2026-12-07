@@ -196,10 +196,19 @@ pub fn scrubbed_env(root: &Path) -> Vec<(String, String)> {
     scrubbed_env_from(root, std::env::vars())
 }
 
+fn resolved_live() -> &'static [(PathBuf, &'static str)] {
+    LIVE.get_or_init(|| {
+        live_resources_from(std::env::vars())
+            .into_iter()
+            .map(|(p, why)| (resolve(&p), why))
+            .collect()
+    })
+}
+
 /// Arm the in-process tripwire for this whole process (integration-test fixtures call it; lib unit tests are
-/// always armed). Captures the live set from the REAL environment on first use.
+/// always armed). Captures and resolves the live set from the REAL environment on first use.
 pub fn arm() {
-    LIVE.get_or_init(|| live_resources_from(std::env::vars()));
+    resolved_live();
     ARMED.store(true, Ordering::SeqCst);
 }
 
@@ -207,12 +216,10 @@ fn armed() -> bool {
     cfg!(test) || ARMED.load(Ordering::SeqCst)
 }
 
-/// Pure verdict: `root` (from `HG_TEST_ROOT`) wins when present; otherwise `live` must not contain `p`.
-/// Paths are resolved first (symlinks, `..`), so neither can slip past.
-pub fn tripwire_verdict(
+fn tripwire_verdict_resolved(
     p: &Path,
     root: Option<&Path>,
-    live: &[(PathBuf, &'static str)],
+    live_resolved: &[(PathBuf, &'static str)],
 ) -> Result<(), String> {
     let real = resolve(p);
     if let Some(root) = root {
@@ -226,8 +233,8 @@ pub fn tripwire_verdict(
             ))
         };
     }
-    for (res, why) in live {
-        if real.starts_with(resolve(res)) {
+    for (res, why) in live_resolved {
+        if real.starts_with(res) {
             return Err(format!(
                 "path {} is a live user resource ({why})",
                 real.display()
@@ -235,6 +242,18 @@ pub fn tripwire_verdict(
         }
     }
     Ok(())
+}
+
+/// Pure verdict: `root` (from `HG_TEST_ROOT`) wins when present; otherwise `live` must not contain `p`.
+/// Paths are resolved first (symlinks, `..`), so neither can slip past.
+pub fn tripwire_verdict(
+    p: &Path,
+    root: Option<&Path>,
+    live: &[(PathBuf, &'static str)],
+) -> Result<(), String> {
+    let resolved: Vec<(PathBuf, &'static str)> =
+        live.iter().map(|(r, why)| (resolve(r), *why)).collect();
+    tripwire_verdict_resolved(p, root, &resolved)
 }
 
 /// Call wherever a config, state, Claude or socket path is RESOLVED (before it is read, written or connected).
@@ -245,7 +264,7 @@ pub fn tripwire(p: &Path, what: &str) {
         .filter(|r| !r.is_empty())
         .map(PathBuf::from)
     {
-        if let Err(msg) = tripwire_verdict(p, Some(&root), &[]) {
+        if let Err(msg) = tripwire_verdict_resolved(p, Some(&root), &[]) {
             use std::io::Write;
             let line = format!("{what}: {msg}");
             if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -261,8 +280,7 @@ pub fn tripwire(p: &Path, what: &str) {
         return;
     }
     if armed() {
-        let live = LIVE.get_or_init(|| live_resources_from(std::env::vars()));
-        if let Err(msg) = tripwire_verdict(p, None, live) {
+        if let Err(msg) = tripwire_verdict_resolved(p, None, resolved_live()) {
             panic!("isolation tripwire: {what}: {msg}");
         }
     }

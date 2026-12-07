@@ -3,9 +3,7 @@
 use super::baseline::{self, Baseline};
 use super::classify::{CascadeRule, Classified, ClassifyCx, EndedSession, classify};
 use super::diff::{self, DiffCx, needs_process};
-use super::matcher::{
-    Matches, PaneLoc, current_native_id, find_tab, find_ws, match_snapshot, pane_locs,
-};
+use super::matcher::{Matches, PaneLoc, SnapshotIndex, current_native_id, match_snapshot_indexed};
 use super::mutations::{
     applied_ends, availability_request, cascade_request, cascade_request_with,
     move_request_following, occupancy_request, rename_request, seat_fact_request,
@@ -13,30 +11,30 @@ use super::mutations::{
 use super::seat_observation::{self, ThreadsRead};
 use crate::config::InstancePaths;
 use crate::journal::Journal;
-use crate::model::change::{ChangeRequest, RequestKind, Requester};
+use crate::model::change::ChangeRequest;
 use crate::model::clone::SeatFactState;
 use crate::model::common::{Availability, Binding, CloneLifecycle, Lifecycle, Runtime};
 use crate::model::effect::EffectStatus;
 use crate::model::harness::Harness;
 use crate::model::native_session::SessionEndReason;
 use crate::model::operation::OpState;
-use crate::model::{AnyId, CloneId, Incarnation, NsId, OpId, SeatId, Timestamp};
+use crate::model::{AnyId, CloneId, EffectId, Incarnation, NsId, OpId, SeatId, Timestamp};
 use crate::ports::clock::Clock;
-use crate::ports::herdr::{HerdrApi, HerdrSnapshot, ProcessInfo, TabInfo, WorkspaceInfo};
+use crate::ports::herdr::{HerdrApi, ProcessInfo, TabInfo, WorkspaceInfo};
 use crate::ports::store::Store;
 use crate::ports::threads::{ThreadsError, ThreadsSeatRef, ThreadsSeatView};
 use crate::ports::writer::Writer;
+use crate::reconcile::bookkeeping::binding_request;
 use crate::reconcile::desired::DesiredRuntime;
 use crate::reconcile::planner::{TOKEN_KEY, incarnation_changed_at};
-use crate::reconcile::{Reconciler, StepReport, consume_prediction, predictions};
+use crate::reconcile::{Reconciler, StepReport, consume_prediction, predictions_with_status};
 use crate::store::tree::CommitView;
 use crate::threads::mapping::SeatRefusals;
 use crate::writer::OpEvent;
-use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 use tokio::sync::{broadcast, watch};
 
@@ -115,6 +113,222 @@ struct PlannedOp {
     verify_ends: bool,
 }
 
+struct SeatObserver {
+    /// Read-only threads seat inspection, once per step (SeatObservation).
+    seat_view: Arc<dyn ThreadsSeatView>,
+    seat_view_logged: AtomicBool,
+    /// Per-seat refusal messages of the last read, when the seat view keeps them (the real one does).
+    seat_refusals: OnceLock<SeatRefusals>,
+    /// When each currently refused seat was first seen refused.
+    refused_since: Mutex<BTreeMap<ThreadsSeatRef, Timestamp>>,
+    /// Seats refused beyond `SEAT_LOST_AFTER`, for the `threads` status component.
+    seat_lost: SeatLost,
+    /// What the last full seat read left behind, for `roster --live`; written only by `observe_seats`.
+    seat_read: SeatReadState,
+    /// Consecutive successful seat reads that found a seated clone Unresolved (0: none did); paces the
+    /// loop's own re-read of those seats.
+    unresolved_reads: AtomicU32,
+}
+
+impl SeatObserver {
+    fn new(seat_view: Arc<dyn ThreadsSeatView>) -> Self {
+        Self {
+            seat_view,
+            seat_view_logged: AtomicBool::new(false),
+            seat_refusals: OnceLock::new(),
+            refused_since: Mutex::new(BTreeMap::new()),
+            seat_lost: SeatLost::default(),
+            seat_read: SeatReadState::default(),
+            unresolved_reads: AtomicU32::new(0),
+        }
+    }
+
+    /// The per-seat refusal messages the seat view kept from its last read.
+    fn refusal_messages(&self) -> BTreeMap<ThreadsSeatRef, String> {
+        self.seat_refusals
+            .get()
+            .map(|r| r.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            .unwrap_or_default()
+    }
+
+    /// Track the seats this read omitted (a per-seat refusal). A seat refused for longer than
+    /// `SEAT_LOST_AFTER` is returned as lost and published to the status slot. A failed read leaves the
+    /// tracking as it was: it says nothing about any seat.
+    fn track_refusals(
+        &self,
+        seated: &[(CloneId, ThreadsSeatRef)],
+        read: &ThreadsRead,
+        messages: &BTreeMap<ThreadsSeatRef, String>,
+        now: Timestamp,
+    ) -> BTreeSet<ThreadsSeatRef> {
+        let ThreadsRead::Statuses(statuses) = read else {
+            return BTreeSet::new();
+        };
+        let mut since = self.refused_since.lock().unwrap_or_else(|e| e.into_inner());
+        let mut lost = BTreeSet::new();
+        let mut entries = Vec::new();
+        let mut still_refused = BTreeSet::new();
+        for (clone, seat) in seated {
+            if statuses.contains_key(seat) {
+                continue;
+            }
+            let message = refusal_message(messages, seat);
+            let first = *since.entry(seat.clone()).or_insert_with(|| {
+                eprintln!(
+                    "herdr-graph: observe: threads refused seat {} of clone {clone}: {message}",
+                    seat.0
+                );
+                now
+            });
+            still_refused.insert(seat.clone());
+            if now - first >= seat_observation::SEAT_LOST_AFTER {
+                entries.push(serde_json::json!({
+                    "clone": clone.to_string(),
+                    "seat": seat.0,
+                    "error": message,
+                    "since": first.to_rfc3339(),
+                    "remedy": seat_observation::SEAT_LOST_REMEDY,
+                }));
+                lost.insert(seat.clone());
+            }
+        }
+        since.retain(|seat, _| still_refused.contains(seat));
+        *self.seat_lost.lock().unwrap_or_else(|e| e.into_inner()) = entries;
+        lost
+    }
+
+    /// Read threads' view of the seated clones and let SeatObservation overlay it on `matches`.
+    async fn observe_seats(
+        &self,
+        desired: &DesiredRuntime,
+        snap_idx: &SnapshotIndex<'_>,
+        changed_at: Option<Timestamp>,
+        matches: &mut Matches,
+        now: Timestamp,
+    ) -> seat_observation::SeatOutcome {
+        let seated = seat_observation::seated_clones(desired);
+        if seated.is_empty() {
+            self.refused_since
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            self.seat_lost
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            self.unresolved_reads.store(0, Ordering::Relaxed);
+            // Nothing seated, nothing to read: healthy and empty.
+            *self.seat_read.lock().unwrap_or_else(|e| e.into_inner()) = SeatReadSnapshot {
+                last: Some(Ok(())),
+                refusals: BTreeMap::new(),
+            };
+            return Default::default();
+        }
+        let seats: Vec<_> = seated.iter().map(|(_, s)| s.clone()).collect();
+        let result = self.seat_view.inspect(&seats).await;
+        let messages = match &result {
+            Ok(_) => self.refusal_messages(),
+            Err(_) => BTreeMap::new(),
+        };
+        // One snapshot per full read, from this read's own outcome, while the step lock is held.
+        {
+            let snapshot = match &result {
+                Ok(statuses) => SeatReadSnapshot {
+                    last: Some(Ok(())),
+                    refusals: seats
+                        .iter()
+                        .filter(|s| !statuses.contains_key(*s))
+                        .map(|s| (s.0.clone(), refusal_message(&messages, s)))
+                        .collect(),
+                },
+                Err(e) => SeatReadSnapshot {
+                    last: Some(Err(e.to_string())),
+                    refusals: BTreeMap::new(),
+                },
+            };
+            *self.seat_read.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
+        }
+        let read = match result {
+            Ok(statuses) => ThreadsRead::Statuses(statuses),
+            Err(e) => {
+                // Threads being down changes no binding; a protocol problem is logged once.
+                if matches!(e, ThreadsError::Rejected(_) | ThreadsError::Unsupported)
+                    && !self.seat_view_logged.swap(true, Ordering::Relaxed)
+                {
+                    eprintln!("herdr-graph: observe: threads seat read refused: {e}");
+                }
+                ThreadsRead::Unavailable
+            }
+        };
+        let lost = self.track_refusals(&seated, &read, &messages, now);
+        let mut bare = BTreeSet::new();
+        let mut live = BTreeSet::new();
+        for (id, loc) in &snap_idx.pane_by_id {
+            live.insert((*id).clone());
+            if loc.pane.agent.is_none() {
+                bare.insert((*id).clone());
+            }
+        }
+        let out = seat_observation::observe_seated(
+            desired, &seated, &read, &live, &bare, changed_at, &lost, matches, now,
+        );
+        if matches!(read, ThreadsRead::Statuses(_)) {
+            if out
+                .facts
+                .iter()
+                .any(|(_, f)| f.state == SeatFactState::Unresolved)
+            {
+                self.unresolved_reads.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.unresolved_reads.store(0, Ordering::Relaxed);
+            }
+        }
+        out
+    }
+
+    /// Retirements threads decided and seat facts to commit, after the step's other observed ops.
+    fn append_seat_ops(
+        ops: &mut Vec<PlannedOp>,
+        desired: &DesiredRuntime,
+        out: seat_observation::SeatOutcome,
+        changed_at: Option<Timestamp>,
+        now: Timestamp,
+    ) {
+        if !out.retire.is_empty() {
+            let retire: Vec<AnyId> = out.retire.iter().map(CloneId::to_any).collect();
+            ops.push(PlannedOp {
+                request: cascade_request(CascadeRule::Pane, &retire, now),
+                ends: vec![],
+                verify_ends: false,
+            });
+        }
+        for clone in out.unknown() {
+            if let Some(rec) = desired.clones.get(clone)
+                && rec.runtime.bound.is_some()
+                && rec.runtime.availability != Availability::Unknown
+            {
+                ops.push(PlannedOp {
+                    request: availability_request(&clone.to_any(), Availability::Unknown),
+                    ends: vec![],
+                    verify_ends: false,
+                });
+            }
+        }
+        for (clone, fact) in out.facts {
+            let Some(rec) = desired.clones.get(&clone) else {
+                continue;
+            };
+            if seat_observation::fact_needs_write(rec, &fact, changed_at) {
+                ops.push(PlannedOp {
+                    request: seat_fact_request(&clone, &fact),
+                    ends: vec![],
+                    verify_ends: false,
+                });
+            }
+        }
+    }
+}
+
 pub struct RuntimeLoop {
     herdr: Arc<dyn HerdrApi>,
     store: Arc<dyn Store>,
@@ -125,25 +339,12 @@ pub struct RuntimeLoop {
     paths: InstancePaths,
     tick: Duration,
     session_ended: broadcast::Sender<SessionEnded>,
-    op_events: Mutex<Option<broadcast::Receiver<OpEvent>>>,
+    op_events: Option<broadcast::Receiver<OpEvent>>,
     state: Mutex<LoopState>,
     step_lock: tokio::sync::Mutex<()>,
     tuning: RwLock<LoopTuning>,
     claude_root: RwLock<PathBuf>,
-    /// Read-only threads seat inspection, once per step (SeatObservation).
-    seat_view: Arc<dyn ThreadsSeatView>,
-    seat_view_logged: std::sync::atomic::AtomicBool,
-    /// Per-seat refusal messages of the last read, when the seat view keeps them (the real one does).
-    seat_refusals: Mutex<SeatRefusals>,
-    /// When each currently refused seat was first seen refused.
-    refused_since: Mutex<BTreeMap<ThreadsSeatRef, Timestamp>>,
-    /// Seats refused beyond `SEAT_LOST_AFTER`, for the `threads` status component.
-    seat_lost: SeatLost,
-    /// What the last full seat read left behind, for `roster --live`; written only by `observe_seats`.
-    seat_read: SeatReadState,
-    /// Consecutive successful seat reads that found a seated clone Unresolved (0: none did); paces the
-    /// loop's own re-read of those seats.
-    unresolved_reads: AtomicU32,
+    seats: SeatObserver,
 }
 
 /// Seats refused beyond the staleness window: `{clone, seat, error, since, remedy}` entries.
@@ -172,23 +373,6 @@ pub struct SeatReadSnapshot {
 /// reconciler's finalize never writes it. Unlike `SeatViewError` (the `status` slot) it is set by transient
 /// failures too and never keeps a stale success.
 pub type SeatReadState = Arc<Mutex<SeatReadSnapshot>>;
-
-fn bookkeeping(args: serde_json::Value) -> ChangeRequest {
-    ChangeRequest {
-        kind: RequestKind::Bookkeeping,
-        args,
-        relied_on: vec![],
-        requester: Requester::default(),
-        supersedes: None,
-        confirmed: None,
-    }
-}
-
-fn binding_request(object: &AnyId, b: &Binding) -> ChangeRequest {
-    bookkeeping(
-        json!({ "sub": "binding", "object": object, "binding": b, "availability": Availability::Present }),
-    )
-}
 
 fn clone_binding(loc: &PaneLoc<'_>, inc: &Incarnation) -> Binding {
     Binding {
@@ -253,11 +437,133 @@ pub(super) fn node_manager_move_warning(d: &DesiredRuntime, c: &Classified) -> O
     })
 }
 
+fn build_move_ops(
+    d: &DesiredRuntime,
+    snap_idx: &SnapshotIndex<'_>,
+    m: &Matches,
+    c: &Classified,
+    ops: &mut Vec<PlannedOp>,
+) -> BTreeSet<CloneId> {
+    let inc = &snap_idx.snap.incarnation;
+    // The one tab a moved-out seat's surviving panes now share, when no other seat owns it or has a clone in it.
+    let follow_of = |seat: &SeatId| -> Option<Binding> {
+        let mut tabs = d
+            .clones
+            .values()
+            .filter(|c| &c.seat == seat && c.lifecycle != CloneLifecycle::Retired)
+            .filter_map(|c| m.clone_pane.get(&c.id).and_then(|p| snap_idx.pane(p)));
+        let first = tabs.next()?;
+        if tabs.any(|l| l.tab.id != first.tab.id) {
+            return None;
+        }
+        let claimed = m.tabs.get(&first.tab.id).is_some_and(|s| s != seat)
+            || first.tab.panes.iter().any(|p| {
+                m.panes
+                    .get(&p.id)
+                    .and_then(|c| d.clones.get(c))
+                    .is_some_and(|c| &c.seat != seat)
+            });
+        (!claimed).then(|| seat_binding(first.ws, first.tab, inc))
+    };
+    let mut attached: BTreeSet<SeatId> = BTreeSet::new();
+    let mut moved: BTreeSet<CloneId> = BTreeSet::new();
+    for mv in &c.moves {
+        moved.insert(mv.clone.clone());
+        let binding = if mv.known {
+            m.clone_pane
+                .get(&mv.clone)
+                .and_then(|p| snap_idx.pane(p))
+                .map(|loc| clone_binding(loc, inc))
+        } else {
+            None
+        };
+        let seat = d
+            .clones
+            .get(&mv.clone)
+            .map(|r| r.seat.clone())
+            .filter(|s| c.moved_out.contains(s) && !attached.contains(s));
+        if let Some(s) = &seat {
+            attached.insert(s.clone());
+        }
+        let follow = seat.as_ref().and_then(follow_of);
+        ops.push(PlannedOp {
+            request: move_request_following(
+                Some(&mv.clone),
+                binding.as_ref(),
+                seat.as_ref(),
+                follow.as_ref(),
+            ),
+            ends: vec![],
+            verify_ends: false,
+        });
+    }
+    for seat in c.moved_out.iter().filter(|s| !attached.contains(*s)) {
+        ops.push(PlannedOp {
+            request: move_request_following(None, None, Some(seat), follow_of(seat).as_ref()),
+            ends: vec![],
+            verify_ends: false,
+        });
+    }
+    moved
+}
+
+fn build_binding_ops(
+    d: &DesiredRuntime,
+    snap_idx: &SnapshotIndex<'_>,
+    m: &Matches,
+    moved: &BTreeSet<CloneId>,
+    retired_now: &BTreeSet<AnyId>,
+    ops: &mut Vec<PlannedOp>,
+) {
+    // Bindings of matched objects. A clone living in a tab graph does not know stays as the move left it.
+    let inc = &snap_idx.snap.incarnation;
+    let mut emit_if_changed = |object: AnyId, rt: &Runtime, b: Binding| {
+        if rt.bound.as_ref() != Some(&b) || rt.availability != Availability::Present {
+            ops.push(PlannedOp {
+                request: binding_request(&object, &b, Availability::Present),
+                ends: vec![],
+                verify_ends: false,
+            });
+        }
+    };
+    for (cid, pid) in &m.clone_pane {
+        let (Some(rec), Some(loc)) = (d.clones.get(cid), snap_idx.pane(pid)) else {
+            continue;
+        };
+        if rec.lifecycle == CloneLifecycle::Retired
+            || moved.contains(cid)
+            || retired_now.contains(&cid.to_any())
+            || !m.tabs.contains_key(&loc.tab.id)
+        {
+            continue;
+        }
+        emit_if_changed(cid.to_any(), &rec.runtime, clone_binding(loc, inc));
+    }
+    for (tid, sid) in &m.tabs {
+        let (Some(rec), Some((ws, tab))) = (d.seats.get(sid), snap_idx.tab(tid)) else {
+            continue;
+        };
+        if rec.lifecycle == Lifecycle::Retired || retired_now.contains(&sid.to_any()) {
+            continue;
+        }
+        emit_if_changed(sid.to_any(), &rec.runtime, seat_binding(ws, tab, inc));
+    }
+    for (wid, tsid) in &m.workspaces {
+        let (Some(rec), Some(ws)) = (d.teamspaces.get(tsid), snap_idx.ws(wid)) else {
+            continue;
+        };
+        if rec.lifecycle == Lifecycle::Retired || retired_now.contains(&tsid.to_any()) {
+            continue;
+        }
+        emit_if_changed(tsid.to_any(), &rec.runtime, ts_binding(ws, inc));
+    }
+}
+
 /// Turn a classification into the requests of one step, in commit order: cascades, renames, occupancy,
 /// moves, explained closures, unknowns (rebind only), and finally binding write-backs for matched objects.
 fn build_ops(
     d: &DesiredRuntime,
-    snap: &HerdrSnapshot,
+    snap_idx: &SnapshotIndex<'_>,
     m: &Matches,
     c: &Classified,
     rebind: bool,
@@ -294,64 +600,7 @@ fn build_ops(
         });
     }
 
-    let locs = pane_locs(snap);
-    // The one tab a moved-out seat's surviving panes now share, when no other seat owns it or has a clone in it.
-    let follow_of = |seat: &SeatId| -> Option<Binding> {
-        let mut tabs = d
-            .clones
-            .values()
-            .filter(|c| &c.seat == seat && c.lifecycle != CloneLifecycle::Retired)
-            .filter_map(|c| m.clone_pane.get(&c.id).and_then(|p| locs.get(p)));
-        let first = tabs.next()?;
-        if tabs.any(|l| l.tab.id != first.tab.id) {
-            return None;
-        }
-        let claimed = m.tabs.get(&first.tab.id).is_some_and(|s| s != seat)
-            || first.tab.panes.iter().any(|p| {
-                m.clone_pane
-                    .iter()
-                    .find(|(_, pid)| **pid == p.id)
-                    .and_then(|(c, _)| d.clones.get(c))
-                    .is_some_and(|c| &c.seat != seat)
-            });
-        (!claimed).then(|| seat_binding(first.ws, first.tab, &snap.incarnation))
-    };
-    let mut attached: BTreeSet<SeatId> = BTreeSet::new();
-    let mut moved: BTreeSet<CloneId> = BTreeSet::new();
-    for mv in &c.moves {
-        moved.insert(mv.clone.clone());
-        let binding = if mv.known {
-            m.clone_pane
-                .get(&mv.clone)
-                .and_then(|p| locs.get(p))
-                .map(|loc| clone_binding(loc, &snap.incarnation))
-        } else {
-            None
-        };
-        let seat = d
-            .clones
-            .get(&mv.clone)
-            .map(|r| r.seat.clone())
-            .filter(|s| c.moved_out.contains(s) && !attached.contains(s));
-        if let Some(s) = &seat {
-            attached.insert(s.clone());
-        }
-        let follow = seat.as_ref().and_then(follow_of);
-        ops.push(plain(move_request_following(
-            Some(&mv.clone),
-            binding.as_ref(),
-            seat.as_ref(),
-            follow.as_ref(),
-        )));
-    }
-    for seat in c.moved_out.iter().filter(|s| !attached.contains(*s)) {
-        ops.push(plain(move_request_following(
-            None,
-            None,
-            Some(seat),
-            follow_of(seat).as_ref(),
-        )));
-    }
+    let moved = build_move_ops(d, snap_idx, m, c, &mut ops);
 
     for object in &c.gone {
         let needs = runtime_of(d, object)
@@ -379,56 +628,7 @@ fn build_ops(
         }
     }
 
-    // Bindings of matched objects. A clone living in a tab graph does not know stays as the move left it.
-    let inc = &snap.incarnation;
-    for (cid, pid) in &m.clone_pane {
-        let (Some(rec), Some(loc)) = (d.clones.get(cid), locs.get(pid)) else {
-            continue;
-        };
-        if rec.lifecycle == CloneLifecycle::Retired
-            || moved.contains(cid)
-            || retired_now.contains(&cid.to_any())
-        {
-            continue;
-        }
-        if !m.tabs.contains_key(&loc.tab.id) {
-            continue;
-        }
-        let b = clone_binding(loc, inc);
-        if rec.runtime.bound.as_ref() != Some(&b)
-            || rec.runtime.availability != Availability::Present
-        {
-            ops.push(plain(binding_request(&cid.to_any(), &b)));
-        }
-    }
-    for (tid, sid) in &m.tabs {
-        let (Some(rec), Some((ws, tab))) = (d.seats.get(sid), find_tab(snap, tid)) else {
-            continue;
-        };
-        if rec.lifecycle == Lifecycle::Retired || retired_now.contains(&sid.to_any()) {
-            continue;
-        }
-        let b = seat_binding(ws, tab, inc);
-        if rec.runtime.bound.as_ref() != Some(&b)
-            || rec.runtime.availability != Availability::Present
-        {
-            ops.push(plain(binding_request(&sid.to_any(), &b)));
-        }
-    }
-    for (wid, tsid) in &m.workspaces {
-        let (Some(rec), Some(ws)) = (d.teamspaces.get(tsid), find_ws(snap, wid)) else {
-            continue;
-        };
-        if rec.lifecycle == Lifecycle::Retired || retired_now.contains(&tsid.to_any()) {
-            continue;
-        }
-        let b = ts_binding(ws, inc);
-        if rec.runtime.bound.as_ref() != Some(&b)
-            || rec.runtime.availability != Availability::Present
-        {
-            ops.push(plain(binding_request(&tsid.to_any(), &b)));
-        }
-    }
+    build_binding_ops(d, snap_idx, m, &moved, &retired_now, &mut ops);
     ops
 }
 
@@ -459,7 +659,7 @@ impl RuntimeLoop {
             paths,
             tick,
             session_ended,
-            op_events: Mutex::new(op_events),
+            op_events,
             // Always a rebind pass first: the daemon may have missed anything while it was down.
             state: Mutex::new(LoopState {
                 healthy: false,
@@ -469,29 +669,23 @@ impl RuntimeLoop {
             step_lock: tokio::sync::Mutex::new(()),
             tuning: RwLock::new(LoopTuning::default()),
             claude_root: RwLock::new(claude_root),
-            seat_view,
-            seat_view_logged: Default::default(),
-            seat_refusals: Default::default(),
-            refused_since: Default::default(),
-            seat_lost: Default::default(),
-            seat_read: Default::default(),
-            unresolved_reads: AtomicU32::new(0),
+            seats: SeatObserver::new(seat_view),
         })
     }
 
     /// The slot this loop publishes lost seats to.
     pub fn seat_lost(&self) -> SeatLost {
-        self.seat_lost.clone()
+        self.seats.seat_lost.clone()
     }
 
     /// The slot this loop publishes its last full seat read to.
     pub fn seat_read(&self) -> SeatReadState {
-        self.seat_read.clone()
+        self.seats.seat_read.clone()
     }
 
     /// Where the seat view keeps the message of each per-seat refusal, for the log and the lost-seat entries.
     pub fn set_seat_refusals(&self, refusals: SeatRefusals) {
-        *self.seat_refusals.lock().unwrap_or_else(|e| e.into_inner()) = refusals;
+        let _ = self.seats.seat_refusals.set(refusals);
     }
 
     pub fn subscribe_session_ended(&self) -> broadcast::Receiver<SessionEnded> {
@@ -527,9 +721,16 @@ impl RuntimeLoop {
         self.state().baseline.clone()
     }
 
+    fn subscribe_op_events(&self) -> Option<broadcast::Receiver<OpEvent>> {
+        self.op_events
+            .as_ref()
+            .map(broadcast::Receiver::resubscribe)
+    }
+
     async fn wait_writer_idle(&self, limit: Duration) {
+        let mut rx = self.subscribe_op_events();
         let deadline = tokio::time::Instant::now() + limit;
-        while tokio::time::Instant::now() < deadline {
+        loop {
             let busy = self
                 .journal
                 .list(&[OpState::Admitted, OpState::Applying], 1)
@@ -538,11 +739,29 @@ impl RuntimeLoop {
             if !busy {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                return;
+            }
+            match rx.as_mut() {
+                Some(r) => {
+                    if let Ok(Err(broadcast::error::RecvError::Closed)) =
+                        tokio::time::timeout(rem.min(Duration::from_millis(50)), r.recv()).await
+                    {
+                        rx = None;
+                    }
+                }
+                None => tokio::time::sleep(rem.min(Duration::from_millis(10))).await,
+            }
         }
     }
 
-    async fn wait_terminal(&self, op: &OpId, limit: Duration) -> Option<OpState> {
+    async fn wait_terminal(
+        &self,
+        op: &OpId,
+        rx: &mut Option<broadcast::Receiver<OpEvent>>,
+        limit: Duration,
+    ) -> Option<OpState> {
         let deadline = tokio::time::Instant::now() + limit;
         loop {
             match self.writer.status(op) {
@@ -552,10 +771,38 @@ impl RuntimeLoop {
                 Ok(None) | Err(_) => return None,
                 Ok(Some(_)) => {}
             }
-            if tokio::time::Instant::now() >= deadline {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
                 return None;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            match rx.as_mut() {
+                Some(r) => {
+                    let wait = rem.min(Duration::from_millis(50));
+                    let got = tokio::time::timeout(wait, async {
+                        loop {
+                            match r.recv().await {
+                                Ok(ev)
+                                    if &ev.op == op
+                                        && !matches!(
+                                            ev.state,
+                                            OpState::Admitted | OpState::Applying
+                                        ) =>
+                                {
+                                    return true;
+                                }
+                                Ok(_) => continue,
+                                Err(broadcast::error::RecvError::Lagged(_)) => return true,
+                                Err(broadcast::error::RecvError::Closed) => return false,
+                            }
+                        }
+                    })
+                    .await;
+                    if matches!(got, Ok(false)) {
+                        *rx = None;
+                    }
+                }
+                None => tokio::time::sleep(rem.min(Duration::from_millis(10))).await,
+            }
         }
     }
 
@@ -588,6 +835,7 @@ impl RuntimeLoop {
         limit: Duration,
         summary: &mut StepSummary,
     ) -> bool {
+        let mut rx = self.subscribe_op_events();
         let mut admitted: Vec<(OpId, Vec<EndedSession>, bool)> = Vec::new();
         let mut all_ok = true;
         for op in ops {
@@ -604,7 +852,7 @@ impl RuntimeLoop {
             }
         }
         for (id, ends, verify) in admitted {
-            match self.wait_terminal(&id, limit).await {
+            match self.wait_terminal(&id, &mut rx, limit).await {
                 Some(OpState::Committed) => {
                     summary.committed += 1;
                     let ends = if verify {
@@ -637,202 +885,12 @@ impl RuntimeLoop {
         all_ok
     }
 
-    /// Read threads' view of the seated clones and let SeatObservation overlay it on `matches`.
-    async fn observe_seats(
-        &self,
-        desired: &DesiredRuntime,
-        snap: &HerdrSnapshot,
-        matches: &mut Matches,
-        now: Timestamp,
-    ) -> seat_observation::SeatOutcome {
-        let seats: Vec<_> = seat_observation::seated_clones(desired)
-            .into_iter()
-            .map(|(_, s)| s)
-            .collect();
-        if seats.is_empty() {
-            self.refused_since
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
-            self.seat_lost
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
-            self.unresolved_reads.store(0, Ordering::Relaxed);
-            // Nothing seated, nothing to read: healthy and empty.
-            *self.seat_read.lock().unwrap_or_else(|e| e.into_inner()) = SeatReadSnapshot {
-                last: Some(Ok(())),
-                refusals: BTreeMap::new(),
-            };
-            return Default::default();
-        }
-        let result = self.seat_view.inspect(&seats).await;
-        // One snapshot per full read, from this read's own outcome, while the step lock is held.
-        {
-            let snapshot = match &result {
-                Ok(statuses) => {
-                    let messages = self.refusal_messages();
-                    SeatReadSnapshot {
-                        last: Some(Ok(())),
-                        refusals: seats
-                            .iter()
-                            .filter(|s| !statuses.contains_key(*s))
-                            .map(|s| (s.0.clone(), refusal_message(&messages, s)))
-                            .collect(),
-                    }
-                }
-                Err(e) => SeatReadSnapshot {
-                    last: Some(Err(e.to_string())),
-                    refusals: BTreeMap::new(),
-                },
-            };
-            *self.seat_read.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
-        }
-        let read = match result {
-            Ok(statuses) => ThreadsRead::Statuses(statuses),
-            Err(e) => {
-                // Threads being down changes no binding; a protocol problem is logged once.
-                if matches!(e, ThreadsError::Rejected(_) | ThreadsError::Unsupported)
-                    && !self
-                        .seat_view_logged
-                        .swap(true, std::sync::atomic::Ordering::Relaxed)
-                {
-                    eprintln!("herdr-graph: observe: threads seat read refused: {e}");
-                }
-                ThreadsRead::Unavailable
-            }
-        };
-        let lost = self.track_refusals(desired, &read, now);
-        let locs = pane_locs(snap);
-        let bare = locs
-            .iter()
-            .filter(|(_, loc)| loc.pane.agent.is_none())
-            .map(|(id, _)| id.clone())
-            .collect();
-        let live = locs.into_keys().collect();
-        let changed_at = incarnation_changed_at(&self.journal);
-        let out = seat_observation::observe(
-            desired, &read, &live, &bare, changed_at, &lost, matches, now,
-        );
-        if matches!(read, ThreadsRead::Statuses(_)) {
-            if out
-                .facts
-                .iter()
-                .any(|(_, f)| f.state == SeatFactState::Unresolved)
-            {
-                self.unresolved_reads.fetch_add(1, Ordering::Relaxed);
-            } else {
-                self.unresolved_reads.store(0, Ordering::Relaxed);
-            }
-        }
-        out
-    }
-
     /// When the loop reads an Unresolved seat again by itself: `seat_recheck` doubled per consecutive
     /// Unresolved read, capped at the tick; `None` while no seated clone reads Unresolved.
     fn seat_recheck(&self) -> Option<Duration> {
-        let n = self.unresolved_reads.load(Ordering::Relaxed);
+        let n = self.seats.unresolved_reads.load(Ordering::Relaxed);
         (n > 0)
             .then(|| crate::reconcile::backoff::deferred(self.tuning().seat_recheck, self.tick, n))
-    }
-
-    /// The per-seat refusal messages the seat view kept from its last read.
-    fn refusal_messages(&self) -> BTreeMap<ThreadsSeatRef, String> {
-        self.seat_refusals
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    /// Track the seats this read omitted (a per-seat refusal). A seat refused for longer than
-    /// `SEAT_LOST_AFTER` is returned as lost and published to the status slot. A failed read leaves the
-    /// tracking as it was: it says nothing about any seat.
-    fn track_refusals(
-        &self,
-        desired: &DesiredRuntime,
-        read: &ThreadsRead,
-        now: Timestamp,
-    ) -> BTreeSet<ThreadsSeatRef> {
-        let ThreadsRead::Statuses(statuses) = read else {
-            return BTreeSet::new();
-        };
-        let messages = self.refusal_messages();
-        let mut since = self.refused_since.lock().unwrap_or_else(|e| e.into_inner());
-        let mut lost = BTreeSet::new();
-        let mut entries = Vec::new();
-        let mut still_refused = BTreeSet::new();
-        for (clone, seat) in seat_observation::seated_clones(desired) {
-            if statuses.contains_key(&seat) {
-                continue;
-            }
-            let message = refusal_message(&messages, &seat);
-            let first = *since.entry(seat.clone()).or_insert_with(|| {
-                eprintln!(
-                    "herdr-graph: observe: threads refused seat {} of clone {clone}: {message}",
-                    seat.0
-                );
-                now
-            });
-            still_refused.insert(seat.clone());
-            if now - first >= seat_observation::SEAT_LOST_AFTER {
-                entries.push(serde_json::json!({
-                    "clone": clone.to_string(),
-                    "seat": seat.0,
-                    "error": message,
-                    "since": first.to_rfc3339(),
-                    "remedy": seat_observation::SEAT_LOST_REMEDY,
-                }));
-                lost.insert(seat);
-            }
-        }
-        since.retain(|seat, _| still_refused.contains(seat));
-        *self.seat_lost.lock().unwrap_or_else(|e| e.into_inner()) = entries;
-        lost
-    }
-
-    /// Retirements threads decided and seat facts to commit, after the step's other observed ops.
-    fn append_seat_ops(
-        &self,
-        ops: &mut Vec<PlannedOp>,
-        desired: &DesiredRuntime,
-        out: seat_observation::SeatOutcome,
-        now: Timestamp,
-    ) {
-        if !out.retire.is_empty() {
-            let retire: Vec<AnyId> = out.retire.iter().map(CloneId::to_any).collect();
-            ops.push(PlannedOp {
-                request: cascade_request(CascadeRule::Pane, &retire, now),
-                ends: vec![],
-                verify_ends: false,
-            });
-        }
-        let changed_at = incarnation_changed_at(&self.journal);
-        for clone in out.unknown() {
-            if let Some(rec) = desired.clones.get(clone)
-                && rec.runtime.bound.is_some()
-                && rec.runtime.availability != Availability::Unknown
-            {
-                ops.push(PlannedOp {
-                    request: availability_request(&clone.to_any(), Availability::Unknown),
-                    ends: vec![],
-                    verify_ends: false,
-                });
-            }
-        }
-        for (clone, fact) in out.facts {
-            let Some(rec) = desired.clones.get(&clone) else {
-                continue;
-            };
-            if seat_observation::fact_needs_write(rec, &fact, changed_at) {
-                ops.push(PlannedOp {
-                    request: seat_fact_request(&clone, &fact),
-                    ends: vec![],
-                    verify_ends: false,
-                });
-            }
-        }
     }
 
     /// One shared step (spec §4.3.6).
@@ -859,14 +917,32 @@ impl RuntimeLoop {
                 store: &*self.store,
                 at: head.clone(),
             };
-            DesiredRuntime::load(&tree, &self.paths.root)?
+            self.reconciler
+                .desired_cache()
+                .get(&tree, &head, &self.paths.root)?
         };
-        let mut matches = match_snapshot(&snap, &desired);
-        let seat_out = self.observe_seats(&desired, &snap, &mut matches, now).await;
+        let snap_idx = SnapshotIndex::new(&snap);
+        let changed_at = incarnation_changed_at(&self.journal);
+        let mut matches = match_snapshot_indexed(&snap_idx, &desired);
+        let seat_out = self
+            .seats
+            .observe_seats(&desired, &snap_idx, changed_at, &mut matches, now)
+            .await;
+        let panes = needs_process(&desired, &snap_idx, &matches);
         let mut procs: BTreeMap<crate::model::HerdrPaneId, ProcessInfo> = BTreeMap::new();
-        for pane in needs_process(&desired, &snap, &matches) {
-            if let Ok(info) = self.herdr.process_info(&pane).await {
-                procs.insert(pane, info);
+        if !panes.is_empty() {
+            let mut set = tokio::task::JoinSet::new();
+            for pane in panes {
+                let herdr = self.herdr.clone();
+                set.spawn(async move {
+                    let res = herdr.process_info(&pane).await;
+                    (pane, res)
+                });
+            }
+            while let Some(joined) = set.join_next().await {
+                if let Ok((pane, Ok(info))) = joined {
+                    procs.insert(pane, info);
+                }
             }
         }
         let claude_root = self
@@ -876,7 +952,7 @@ impl RuntimeLoop {
             .clone();
         let cx = DiffCx {
             desired: &desired,
-            snap: &snap,
+            snap: &snap_idx,
             matches: &matches,
             claude_root: &claude_root,
             procs: &procs,
@@ -884,7 +960,8 @@ impl RuntimeLoop {
         let base_matches;
         let (elements, baseline_matches) = match (&baseline, rebind) {
             (Some(b), false) => {
-                let mut bm = match_snapshot(&b.snapshot, &desired);
+                let base_idx = SnapshotIndex::new(&b.snapshot);
+                let mut bm = match_snapshot_indexed(&base_idx, &desired);
                 // Clones threads unbound this step are Unknown, not closed.
                 for clone in &seat_out.unbound {
                     if let Some(p) = bm.clone_pane.remove(clone) {
@@ -893,7 +970,7 @@ impl RuntimeLoop {
                 }
                 base_matches = bm;
                 (
-                    diff::diff(&cx, &b.snapshot, &base_matches),
+                    diff::diff(&cx, &base_idx, &base_matches),
                     Some(&base_matches),
                 )
             }
@@ -912,7 +989,11 @@ impl RuntimeLoop {
                 });
             }
         }
-        let preds = predictions(&self.journal);
+        let raw_preds = predictions_with_status(&self.journal);
+        let preds: Vec<_> = raw_preds
+            .iter()
+            .map(|p| (p.effect.clone(), p.end.clone()))
+            .collect();
         let mut classified = classify(
             &ClassifyCx {
                 desired: &desired,
@@ -929,8 +1010,8 @@ impl RuntimeLoop {
         for w in &classified.warnings {
             eprintln!("{w}");
         }
-        let mut ops = build_ops(&desired, &snap, &matches, &classified, rebind, now);
-        self.append_seat_ops(&mut ops, &desired, seat_out, now);
+        let mut ops = build_ops(&desired, &snap_idx, &matches, &classified, rebind, now);
+        SeatObserver::append_seat_ops(&mut ops, &desired, seat_out, changed_at, now);
 
         let mut summary = StepSummary {
             mode: Some(if rebind {
@@ -953,18 +1034,17 @@ impl RuntimeLoop {
         for ef in &classified.consumed {
             consume_prediction(&self.journal, ef);
         }
-        let spent: BTreeSet<_> = predictions(&self.journal)
+        let done_unconsumed: BTreeSet<EffectId> = raw_preds
             .into_iter()
-            .map(|(ef, _)| ef)
+            .filter(|p| p.status == EffectStatus::Done && !classified.consumed.contains(&p.effect))
+            .map(|p| p.effect)
             .collect();
-        for ef in spent {
-            if matches!(self.journal.get_effect(&ef), Ok(Some(r)) if r.status == EffectStatus::Done)
-            {
-                consume_prediction(&self.journal, &ef);
-            }
+        for ef in done_unconsumed {
+            consume_prediction(&self.journal, &ef);
         }
+        let same_snap = baseline.as_ref().is_some_and(|b| b.snapshot == snap);
         let new_baseline = Baseline::new(snap.clone(), now);
-        if let Err(e) = baseline::save(&self.paths.baseline, &new_baseline) {
+        if !same_snap && let Err(e) = baseline::save(&self.paths.baseline, &new_baseline) {
             eprintln!("herdr-graph: observe: cannot persist baseline: {e}");
         }
         {
@@ -1004,9 +1084,12 @@ impl RuntimeLoop {
         let head = self.store.head()?;
         let tree = CommitView {
             store: &*self.store,
-            at: head,
+            at: head.clone(),
         };
-        let d = DesiredRuntime::load(&tree, &self.paths.root)?;
+        let d = self
+            .reconciler
+            .desired_cache()
+            .get(&tree, &head, &self.paths.root)?;
         let mut ops: Vec<PlannedOp> = Vec::new();
         let mut mark = |object: AnyId, rt: &Runtime| {
             if rt.bound.is_some() && rt.availability != Availability::Unknown {
@@ -1047,11 +1130,7 @@ impl RuntimeLoop {
     /// complete snapshot (spec §4.3.1), as do deferred effects' wake times and the re-read of an Unresolved
     /// seat (`LoopTuning::seat_recheck`). Returns when `shutdown` turns true.
     pub async fn run(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
-        let mut op_rx = self
-            .op_events
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let mut op_rx = self.subscribe_op_events();
         let mut events: Option<crate::ports::herdr::HerdrEventStream> = None;
         let mut ticker = tokio::time::interval(self.tick.max(Duration::from_millis(1)));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1083,8 +1162,13 @@ impl RuntimeLoop {
                     .clamp(Duration::from_millis(20), self.tick)
             });
             let wake = wake.into_iter().chain(self.seat_recheck()).min();
+            let mut should_debounce = false;
             tokio::select! {
-                _ = shutdown.changed() => {}
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        return;
+                    }
+                }
                 _ = async { match wake { Some(d) => tokio::time::sleep(d).await, None => std::future::pending::<()>().await } } => {}
                 _ = ticker.tick() => {}
                 _ = async { if resubscribe { tokio::time::sleep(Duration::from_secs(5)).await } else { std::future::pending::<()>().await } } => {}
@@ -1098,6 +1182,7 @@ impl RuntimeLoop {
                         events = None;
                         self.force_rebind();
                     }
+                    should_debounce = true;
                 }
                 ev = async {
                     match op_rx.as_mut() {
@@ -1108,10 +1193,22 @@ impl RuntimeLoop {
                     if matches!(ev, Err(broadcast::error::RecvError::Closed)) {
                         op_rx = None;
                     }
+                    should_debounce = true;
                 }
             }
-            // One step per burst: let the rest of the burst arrive, then drop what queued meanwhile.
-            tokio::time::sleep(self.tuning().debounce).await;
+            if should_debounce {
+                let d = self.tuning().debounce;
+                if !d.is_zero() {
+                    tokio::select! {
+                        _ = shutdown.changed() => {
+                            if *shutdown.borrow() {
+                                return;
+                            }
+                        }
+                        _ = tokio::time::sleep(d) => {}
+                    }
+                }
+            }
             if let Some(rx) = events.as_mut() {
                 while rx.try_recv().is_ok() {}
             }

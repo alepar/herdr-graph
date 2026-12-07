@@ -139,6 +139,21 @@ pub enum SeatRestoreRefusal {
 }
 
 impl SeatRestoreRefusal {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotFound => "not_found",
+            Self::Unauthorized => "unauthorized",
+            Self::TargetAlreadyOwned => "target_already_owned",
+            Self::InvalidRequest => "invalid_request",
+            Self::Unsupported => "unsupported",
+            Self::InstanceMismatch => "instance_mismatch",
+            Self::ServiceBusy => "service_busy",
+            Self::StaleHostObservation => "stale_host_observation",
+            Self::Unreachable => "unreachable",
+            Self::OutcomeUnknown => "outcome_unknown",
+        }
+    }
+
     pub fn retryable(self) -> bool {
         matches!(
             self,

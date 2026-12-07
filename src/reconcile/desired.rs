@@ -11,7 +11,8 @@ use crate::model::{AnyId, CloneId, OpId, SeatId, TeamspaceId};
 use crate::ports::store::StoreError;
 use crate::store::layout;
 use crate::store::tree::TreeRead;
-use std::collections::BTreeMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -85,13 +86,25 @@ impl DesiredTab {
         is_unknown(&self.bound, self.availability)
     }
 }
+/// The `{harness, model, args}` shape recorded at launch and compared for session replacement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchShape {
+    pub harness: Harness,
+    pub model: Option<String>,
+    pub args: Vec<String>,
+}
+
 impl DesiredPane {
     pub fn is_unknown(&self) -> bool {
         is_unknown(&self.bound, self.availability)
     }
     /// The `{harness, model, args}` shape a replacement compares against `launched:<clone>`.
-    pub fn launch_shape(&self) -> serde_json::Value {
-        serde_json::json!({ "harness": self.harness, "model": self.model, "args": self.args })
+    pub fn launch_shape(&self) -> LaunchShape {
+        LaunchShape {
+            harness: self.harness,
+            model: self.model.clone(),
+            args: self.args.clone(),
+        }
     }
 }
 
@@ -151,15 +164,20 @@ impl DesiredRuntime {
                 rev: ts.rev,
             });
         }
-        let seats: Vec<SeatRecord> = d.seats.values().cloned().collect();
-        for seat in seats {
-            let Some(ts) = d.teamspaces.get(&seat.teamspace).cloned() else {
+        let mut active_clones: HashMap<&SeatId, Vec<&CloneRecord>> = HashMap::new();
+        for c in d.clones.values() {
+            if c.lifecycle == CloneLifecycle::Active {
+                active_clones.entry(&c.seat).or_default().push(c);
+            }
+        }
+        for seat in d.seats.values() {
+            let Some(ts) = d.teamspaces.get(&seat.teamspace) else {
                 continue;
             };
             if ts.lifecycle != Lifecycle::Active || seat.lifecycle != Lifecycle::Active {
                 continue;
             }
-            let cfg: EffectiveSeatConfig = resolve_in(tree, &seat)?;
+            let cfg: EffectiveSeatConfig = resolve_in(tree, seat)?;
             let (cwd, _) = resolve_cwd(
                 cfg.cwd.as_deref(),
                 ts.project_repo.as_deref(),
@@ -177,25 +195,14 @@ impl DesiredRuntime {
                 availability: seat.runtime.availability,
                 rev: seat.rev,
             });
-            let clones: Vec<CloneRecord> = d
-                .clones
-                .values()
-                .filter(|c| c.seat == seat.id && c.lifecycle == CloneLifecycle::Active)
-                .cloned()
-                .collect();
-            for c in clones {
+            for c in active_clones.get(&seat.id).into_iter().flatten() {
                 let resume = profile(cfg.harness)
                     .supports_resume()
                     .then(|| {
                         latest_ended(&c.sessions, cfg.harness).map(|s| s.native_session_id.clone())
                     })
                     .flatten();
-                let occupant_native_id = c.occupant.as_ref().and_then(|o| {
-                    c.sessions
-                        .iter()
-                        .find(|s| s.id == o.native_session)
-                        .map(|s| s.native_session_id.clone())
-                });
+                let occupant_native_id = c.occupant_native_id().map(str::to_owned);
                 d.panes.push(DesiredPane {
                     clone: c.id.clone(),
                     seat: seat.id.clone(),

@@ -11,7 +11,7 @@ use crate::ports::herdr::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 pub const M_SNAPSHOT: &str = "session.snapshot";
@@ -132,7 +132,11 @@ pub fn error_to_rejected(method: &str, e: &WireError) -> HerdrError {
 
 /// `true` when a [`HerdrError::Rejected`] carries the given Herdr error code.
 pub fn is_code(err: &HerdrError, code: &str) -> bool {
-    matches!(err, HerdrError::Rejected { message, .. } if message.starts_with(&format!("{code}:")))
+    matches!(
+        err,
+        HerdrError::Rejected { message, .. }
+            if message.strip_prefix(code).is_some_and(|rest| rest.starts_with(':'))
+    )
 }
 
 fn proto(msg: impl Into<String>) -> HerdrError {
@@ -212,18 +216,19 @@ pub fn parse_snapshot(v: &Value) -> Result<HerdrSnapshot, HerdrError> {
             .and_then(Value::as_array)
             .ok_or_else(|| proto(format!("snapshot lacks `{key}` array")))
     };
-    let agents = list("agents")?;
+    let mut agents_by_pane: HashMap<&str, AgentInfo> = HashMap::new();
+    for a in list("agents")? {
+        if let (Some(pid), Some(info)) = (a.get("pane_id").and_then(Value::as_str), parse_agent(a))
+        {
+            agents_by_pane.entry(pid).or_insert(info);
+        }
+    }
     let mut panes_by_tab: BTreeMap<String, Vec<PaneInfo>> = BTreeMap::new();
     for p in list("panes")? {
         let mut pane = parse_pane(p)?;
         // The dedicated agents list is authoritative when it names the pane.
-        let id = pane.id.0.clone();
-        if let Some(a) = agents
-            .iter()
-            .find(|a| a.get("pane_id").and_then(Value::as_str) == Some(id.as_str()))
-            && let Some(info) = parse_agent(a)
-        {
-            pane.agent = Some(info);
+        if let Some(info) = agents_by_pane.get(pane.id.0.as_str()) {
+            pane.agent = Some(info.clone());
         }
         panes_by_tab
             .entry(str_field(p, "tab_id")?.to_owned())
