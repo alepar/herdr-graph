@@ -71,13 +71,13 @@ pub enum FrameError {
 }
 
 pub fn encode_frame<T: Serialize>(msg: &T) -> Result<Vec<u8>, FrameError> {
-    let body = serde_json::to_vec(msg)?;
-    if body.len() as u64 > MAX_FRAME_LEN as u64 {
-        return Err(FrameError::TooLarge(body.len() as u64));
+    let mut out = vec![0u8; 4];
+    serde_json::to_writer(&mut out, msg)?;
+    let body_len = out.len() - 4;
+    if body_len as u64 > MAX_FRAME_LEN as u64 {
+        return Err(FrameError::TooLarge(body_len as u64));
     }
-    let mut out = Vec::with_capacity(4 + body.len());
-    out.extend_from_slice(&(body.len() as u32).to_be_bytes());
-    out.extend_from_slice(&body);
+    out[..4].copy_from_slice(&(body_len as u32).to_be_bytes());
     Ok(out)
 }
 

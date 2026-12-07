@@ -8,8 +8,7 @@ use crate::model::native_session::NativeSession;
 use serde::{Deserialize, Serialize};
 
 /// Deserialized through `impl Deserialize` below, which settles a legacy seat fact's `keyed` from `keyless`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(remote = "Self")]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CloneRecord {
     pub schema: u32,
     pub id: CloneId,
@@ -57,26 +56,117 @@ pub struct CloneRecord {
     pub keyless: bool,
 }
 
-impl Serialize for CloneRecord {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        CloneRecord::serialize(self, s)
-    }
+#[derive(Deserialize)]
+struct RawSeatFact {
+    seat: String,
+    #[serde(flatten)]
+    state: RawSeatFactState,
+    read_at: Timestamp,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum RawSeatFactState {
+    Resolved {
+        pane: HerdrPaneId,
+    },
+    Unresolved,
+    KeyConflict {
+        pane: Option<HerdrPaneId>,
+    },
+    Retired {
+        reversible: bool,
+        #[serde(default)]
+        keyed: Option<bool>,
+        #[serde(default)]
+        retired_at: Option<Timestamp>,
+    },
+}
+
+#[derive(Deserialize)]
+struct RawCloneRecord {
+    schema: u32,
+    id: CloneId,
+    rev: u64,
+    seat: SeatId,
+    name: String,
+    #[serde(default)]
+    name_history: Vec<NameChange>,
+    lifecycle: CloneLifecycle,
+    #[serde(default)]
+    retired: Option<Retirement>,
+    #[serde(default)]
+    runtime: Runtime,
+    #[serde(default)]
+    occupant: Option<Occupant>,
+    #[serde(default)]
+    sessions: Vec<NativeSession>,
+    #[serde(default)]
+    opt_outs: Vec<String>,
+    #[serde(default)]
+    invitations: Vec<Invitation>,
+    #[serde(default)]
+    reload_required: bool,
+    #[serde(default)]
+    threads_seat: Option<String>,
+    #[serde(default)]
+    threads_seat_history: Vec<String>,
+    #[serde(default)]
+    seat_intent: Option<SeatIntent>,
+    #[serde(default)]
+    seat_fact: Option<RawSeatFact>,
+    #[serde(default)]
+    key_reservation: Option<KeyReservation>,
+    #[serde(default)]
+    keyless: bool,
 }
 
 impl<'de> Deserialize<'de> for CloneRecord {
     /// A retired `seat_fact` written before `keyed` existed takes it from the clone: the old graph against an
     /// upgraded threads daemon recorded a keyless seat's reversible close too, so `keyed = !keyless`.
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        use serde::de::Error;
-        let mut v = serde_json::Value::deserialize(d)?;
-        let keyless = v.get("keyless").and_then(|k| k.as_bool()).unwrap_or(false);
-        if let Some(fact) = v.get_mut("seat_fact").and_then(|f| f.as_object_mut())
-            && fact.get("state").and_then(|s| s.as_str()) == Some("retired")
-            && !fact.contains_key("keyed")
-        {
-            fact.insert("keyed".into(), (!keyless).into());
-        }
-        CloneRecord::deserialize(v).map_err(D::Error::custom)
+        let raw = RawCloneRecord::deserialize(d)?;
+        let keyless = raw.keyless;
+        let seat_fact = raw.seat_fact.map(|f| SeatFact {
+            seat: f.seat,
+            state: match f.state {
+                RawSeatFactState::Resolved { pane } => SeatFactState::Resolved { pane },
+                RawSeatFactState::Unresolved => SeatFactState::Unresolved,
+                RawSeatFactState::KeyConflict { pane } => SeatFactState::KeyConflict { pane },
+                RawSeatFactState::Retired {
+                    reversible,
+                    keyed,
+                    retired_at,
+                } => SeatFactState::Retired {
+                    reversible,
+                    keyed: keyed.unwrap_or(!keyless),
+                    retired_at,
+                },
+            },
+            read_at: f.read_at,
+        });
+        Ok(CloneRecord {
+            schema: raw.schema,
+            id: raw.id,
+            rev: raw.rev,
+            seat: raw.seat,
+            name: raw.name,
+            name_history: raw.name_history,
+            lifecycle: raw.lifecycle,
+            retired: raw.retired,
+            runtime: raw.runtime,
+            occupant: raw.occupant,
+            sessions: raw.sessions,
+            opt_outs: raw.opt_outs,
+            invitations: raw.invitations,
+            reload_required: raw.reload_required,
+            threads_seat: raw.threads_seat,
+            threads_seat_history: raw.threads_seat_history,
+            seat_intent: raw.seat_intent,
+            seat_fact,
+            key_reservation: raw.key_reservation,
+            keyless,
+        })
     }
 }
 

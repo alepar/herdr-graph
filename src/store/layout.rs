@@ -338,12 +338,12 @@ pub fn graph_id(tr: &dyn TreeRead) -> Result<GraphId, StoreError> {
     })
 }
 
-/// Resolve any id to its current location (spec §2.1: paths are never cached as authority).
+/// Resolve any id to its current location by scanning the tree (spec §2.1: paths are never cached as authority).
 /// Operational records inspect ID-named candidates in both layouts and reject corrupt/duplicate matches.
 /// app_ uses its direct path; other standalone objects scan their supported roots.
 /// gr_ → the instance root folder with record `graph.toml` (spec §2.3).
 /// mem_/ns_/ef_/pl_ → Ok(None) (not standalone objects). `folder` = object dir (folder records) or the file's parent.
-pub fn locate(tr: &dyn TreeRead, id: &AnyId) -> Result<Option<ObjectLocation>, StoreError> {
+pub fn scan_locate(tr: &dyn TreeRead, id: &AnyId) -> Result<Option<ObjectLocation>, StoreError> {
     match id.kind() {
         IdKind::Graph => {
             if tr.read_file(&graph_toml())?.is_none() {
@@ -378,6 +378,19 @@ pub fn locate(tr: &dyn TreeRead, id: &AnyId) -> Result<Option<ObjectLocation>, S
         ),
         IdKind::NativeSession | IdKind::Member | IdKind::Effect | IdKind::Plan => Ok(None),
     }
+}
+
+/// Resolve any id to its current location via `TreeRead::locate` (uses store/overlay caches when available).
+pub fn locate(tr: &dyn TreeRead, id: &AnyId) -> Result<Option<ObjectLocation>, StoreError> {
+    tr.locate(id)
+}
+
+/// The action record `act`, or None when it does not exist at this revision.
+pub fn read_action(tr: &dyn TreeRead, act: &ActionId) -> Result<Option<ActionRecord>, StoreError> {
+    let Some(loc) = locate(tr, &act.to_any())? else {
+        return Ok(None);
+    };
+    read_toml(tr, &loc.record_path)
 }
 
 /// Sibling slugs already taken under a dir (for unique_slug): the names of its subdirectories.

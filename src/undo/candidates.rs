@@ -3,7 +3,6 @@ use crate::model::action::{ActionKind, ActionRecord};
 use crate::model::{ActionId, AnyId, IdKind, Timestamp};
 use crate::ports::store::StoreError;
 use crate::store::layout;
-use crate::store::record::read_toml;
 use crate::store::tree::TreeRead;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,10 +41,7 @@ pub fn read_action(
     tree: &dyn TreeRead,
     act: &ActionId,
 ) -> Result<Option<ActionRecord>, StoreError> {
-    let Some(loc) = layout::locate(tree, &act.to_any())? else {
-        return Ok(None);
-    };
-    read_toml(tree, &loc.record_path)
+    layout::read_action(tree, act)
 }
 
 /// Display names of graph objects, so summaries read as names rather than ids.

@@ -56,19 +56,19 @@ pub enum PointerEdit {
 impl Pointers {
     pub fn load(tree: &dyn TreeRead) -> Result<Self, StoreError> {
         let mut p = Pointers::default();
-        for (_, ts) in layout::list_teamspaces(tree)? {
+        for (ts_loc, ts) in layout::list_teamspaces(tree)? {
             p.default_managers.insert(ts.id, ts.default_manager);
-        }
-        for (_, s) in layout::all_seats(tree)? {
-            p.seats.insert(
-                s.id,
-                SeatPointer {
-                    name: s.name,
-                    teamspace: s.teamspace,
-                    manager: s.manager,
-                    retired: s.lifecycle == Lifecycle::Retired,
-                },
-            );
+            for (_, s) in layout::list_seats(tree, &ts_loc.folder)? {
+                p.seats.insert(
+                    s.id,
+                    SeatPointer {
+                        name: s.name,
+                        teamspace: s.teamspace,
+                        manager: s.manager,
+                        retired: s.lifecycle == Lifecycle::Retired,
+                    },
+                );
+            }
         }
         p.node_manager_seat = layout::read_graph(tree)?.node_manager_seat;
         Ok(p)
@@ -185,16 +185,29 @@ impl Pointers {
             .collect())
     }
 
+    fn first_live_manager(&self, id: &SeatId) -> Option<SeatId> {
+        let mut cur = self.effective_manager(id).ok()??;
+        let mut steps = 0usize;
+        while self.is_retired(&cur) {
+            steps += 1;
+            if steps >= self.seats.len() {
+                return None;
+            }
+            cur = self.effective_manager(&cur).ok()??;
+        }
+        Some(cur)
+    }
+
     /// The live seats whose first live manager is `seat`, in id order (retired seats are not reports). A seat whose
     /// own chain is an integrity error is skipped here, not fatal: that error belongs to its own `seat.resolve`.
     pub fn reports(&self, seat: &SeatId) -> Vec<SeatId> {
+        if self.is_retired(seat) || self.manager_chain(seat).is_err() {
+            return Vec::new();
+        }
         self.seats
             .iter()
             .filter(|(id, s)| !s.retired && *id != seat)
-            .filter(|(id, _)| {
-                self.manager_chain(id)
-                    .is_ok_and(|c| c.first() == Some(seat))
-            })
+            .filter(|(id, _)| self.first_live_manager(id).as_ref() == Some(seat))
             .map(|(id, _)| id.clone())
             .collect()
     }
@@ -230,7 +243,18 @@ impl Pointers {
 }
 
 pub fn live_node_manager(tree: &dyn TreeRead) -> Result<Option<SeatId>, StoreError> {
-    Ok(Pointers::load(tree)?.live_node_manager())
+    let Some(nm) = layout::read_graph(tree)?.node_manager_seat else {
+        return Ok(None);
+    };
+    let Some(loc) = tree.locate(&nm.to_any())? else {
+        return Ok(None);
+    };
+    let Some(seat) =
+        crate::store::record::read_toml::<crate::model::seat::SeatRecord>(tree, &loc.record_path)?
+    else {
+        return Ok(None);
+    };
+    Ok((seat.lifecycle != Lifecycle::Retired).then_some(nm))
 }
 
 pub fn manager_chain(tree: &dyn TreeRead, seat: &SeatId) -> Result<Vec<SeatId>, StoreError> {
@@ -515,5 +539,27 @@ mod tests {
             manager: Some(b.id("c")),
         });
         assert_eq!(ok.cycle_from(&[b.id("a"), b.id("b")]), None);
+    }
+
+    #[test]
+    fn reports_handles_retired_cycle_and_broken_seat() {
+        let b = B::new()
+            .seat("boss", None, false)
+            .seat("r1", Some("boss"), true)
+            .seat("r2", Some("r1"), true)
+            .seat("live", Some("r2"), false);
+        let mut p = b.p.clone();
+        // Cycle among retired seats: r1 -> r2 -> r1, with `live` pointing into it.
+        p.apply(&PointerEdit::SeatManager {
+            seat: b.id("r1"),
+            manager: Some(b.id("r2")),
+        });
+        assert_eq!(p.reports(&b.id("boss")), Vec::<SeatId>::new());
+        // Broken chain on the queried seat itself returns no reports.
+        p.apply(&PointerEdit::SeatManager {
+            seat: b.id("boss"),
+            manager: Some(SeatId::new()),
+        });
+        assert_eq!(p.reports(&b.id("boss")), Vec::<SeatId>::new());
     }
 }

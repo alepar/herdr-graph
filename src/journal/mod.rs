@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS ops(
   state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, commit_oid TEXT, action_id TEXT,
   rejection_json TEXT, supersedes TEXT, superseded_by TEXT, admitted_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS ops_state_seq ON ops(state, seq);
+CREATE INDEX IF NOT EXISTS ops_committed_plan ON ops(json_extract(request_json, '$.confirmed.plan')) WHERE state = 'committed';
 CREATE TABLE IF NOT EXISTS effects(
   effect_id TEXT PRIMARY KEY, op_id TEXT NOT NULL, object_id TEXT NOT NULL, kind TEXT NOT NULL,
   object_rev INTEGER NOT NULL, status TEXT NOT NULL, record_json TEXT NOT NULL, updated_at TEXT NOT NULL);
@@ -169,10 +170,13 @@ impl Journal {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
+        let ver: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if ver < 2 {
+            conn.pragma_update(None, "journal_mode", "WAL")?;
+            conn.execute_batch(SCHEMA)?;
+            conn.pragma_update(None, "user_version", 2)?;
+        }
         conn.pragma_update(None, "synchronous", "FULL")?;
-        conn.pragma_update(None, "user_version", 1)?;
-        conn.execute_batch(SCHEMA)?;
         Ok(Self {
             conn: Mutex::new(conn),
             path: path.to_path_buf(),
@@ -421,15 +425,17 @@ impl Journal {
     }
 
     pub fn set_requester(&self, op: &OpId, requester: &Requester, now: Timestamp) -> Result<()> {
-        let conn = self.conn();
-        let row = Self::get_on(&conn, op)?
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row = Self::get_on(&tx, op)?
             .ok_or(JournalError::Sql(rusqlite::Error::QueryReturnedNoRows))?;
         let mut req = row.request;
         req.requester = requester.clone();
-        conn.execute(
+        tx.execute(
             "UPDATE ops SET request_json=?2, updated_at=?3 WHERE op_id=?1",
             params![op.as_str(), serde_json::to_string(&req)?, ts(now)],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -539,6 +545,23 @@ impl Journal {
         Ok(())
     }
 
+    pub fn meta_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        let escaped = prefix
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("{escaped}%");
+        let conn = self.conn();
+        let mut stmt =
+            conn.prepare("SELECT key, value FROM meta WHERE key LIKE ?1 ESCAPE '\\' ORDER BY key")?;
+        let rows = stmt
+            .query_map([pattern], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     // Effects table: schema owned here, rows written by the reconciler (hg-zmi.7).
 
     fn upsert_effect_on(conn: &Connection, e: &EffectRecord) -> Result<()> {
@@ -613,14 +636,29 @@ impl Journal {
         last_error: Option<&str>,
         now: Timestamp,
     ) -> Result<()> {
-        let conn = self.conn();
-        let Some(mut e) = Self::get_effect_on(&conn, id)? else {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(mut e) = Self::get_effect_on(&tx, id)? else {
             return Err(JournalError::Sql(rusqlite::Error::QueryReturnedNoRows));
         };
         e.status = s;
         e.last_error = last_error.map(str::to_owned);
         e.updated_at = now;
-        Self::upsert_effect_on(&conn, &e)
+        Self::upsert_effect_on(&tx, &e)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn effect_status_counts(&self) -> Result<BTreeMap<EffectStatus, u64>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT status, COUNT(*) FROM effects GROUP BY status")?;
+        let rows = stmt
+            .query_map([], |r| {
+                let status = parse_json(0, &format!("\"{}\"", r.get::<_, String>(0)?))?;
+                Ok((status, r.get::<_, i64>(1)? as u64))
+            })?
+            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+        Ok(rows)
     }
 
     // Notices table: durable attention notifications, written with the effect status (hg-zmi.63).

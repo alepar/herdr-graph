@@ -2,20 +2,23 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Once;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Write `bytes` to `path` atomically: a temp file in `tmp_dir` (same filesystem as `path`), `sync_all`, rename
 /// over `path`, then fsync `path`'s parent directory. A crash leaves either the old or the new content.
 pub fn write_atomic_in(tmp_dir: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
     std::fs::create_dir_all(tmp_dir)?;
     let name = path
         .file_name()
         .map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let tmp = tmp_dir.join(format!(".{name}.{}.{nanos}.tmp", std::process::id()));
+    let seq = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+    let tmp = tmp_dir.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
     let result = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);

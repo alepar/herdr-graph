@@ -1118,7 +1118,7 @@ mod targeted_lookup {
             self.inner.list_dir(at, path)
         }
         fn locate(&self, at: &CommitId, id: &AnyId) -> Result<Option<ObjectLocation>, StoreError> {
-            layout::locate(
+            layout::scan_locate(
                 &CommitView {
                     store: self,
                     at: at.clone(),
@@ -1371,8 +1371,8 @@ mod instruction_source {
             Err(InstructionError::NotAllowed { .. })
         ));
         assert_eq!(
-            InstructionFile::parse(ScopeKind::Seat, "AGENTS.md"),
-            Ok(InstructionFile::AgentsMd)
+            InstructionFile::parse(ScopeKind::Seat, "AGENTS.md").unwrap(),
+            InstructionFile::AgentsMd
         );
         let ok = InstructionFile::parse(ScopeKind::Global, "rules/a_b-9.md").unwrap();
         assert_eq!(ok.rel(), "rules/a_b-9.md");
@@ -1390,28 +1390,28 @@ mod instruction_source {
         let fx = fixture();
         let v = fx.store.at(&fx.head);
         assert_eq!(
-            resolve_scope(&v, ScopeKind::Global, None),
-            Ok(InstructionScope::Global)
+            resolve_scope(&v, ScopeKind::Global, None).unwrap(),
+            InstructionScope::Global
         );
         assert!(matches!(
             resolve_scope(&v, ScopeKind::Global, Some("x")),
             Err(InstructionError::Usage(_))
         ));
         assert_eq!(
-            resolve_scope(&v, ScopeKind::Teamspace, Some("alpha")),
-            Ok(InstructionScope::Teamspace(fx.alpha.id.clone()))
+            resolve_scope(&v, ScopeKind::Teamspace, Some("alpha")).unwrap(),
+            InstructionScope::Teamspace(fx.alpha.id.clone())
         );
         assert_eq!(
-            resolve_scope(&v, ScopeKind::Teamspace, Some(fx.alpha.id.as_str())),
-            Ok(InstructionScope::Teamspace(fx.alpha.id.clone()))
+            resolve_scope(&v, ScopeKind::Teamspace, Some(fx.alpha.id.as_str())).unwrap(),
+            InstructionScope::Teamspace(fx.alpha.id.clone())
         );
         assert_eq!(
-            resolve_scope(&v, ScopeKind::Seat, Some("a1")),
-            Ok(InstructionScope::Seat(fx.a1.id.clone()))
+            resolve_scope(&v, ScopeKind::Seat, Some("a1")).unwrap(),
+            InstructionScope::Seat(fx.a1.id.clone())
         );
         assert_eq!(
-            resolve_scope(&v, ScopeKind::Seat, Some(fx.a1.id.as_str())),
-            Ok(InstructionScope::Seat(fx.a1.id.clone()))
+            resolve_scope(&v, ScopeKind::Seat, Some(fx.a1.id.as_str())).unwrap(),
+            InstructionScope::Seat(fx.a1.id.clone())
         );
         assert!(matches!(
             resolve_scope(&v, ScopeKind::Seat, Some("nope")),
@@ -1709,5 +1709,61 @@ mod instruction_source {
         for bad in ["1\u{FE0F}", "\u{FE0F}", "\u{2764}\u{FE0F}\u{FE0F}"] {
             assert!(reason(bad).contains("U+FE0F"), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn count_store_locate_cache_and_overlay_skip_unrelated_edits() {
+        let (_t, store) = new_instance();
+        let ts = teamspace("alpha");
+        let ts_dir = layout::teamspace_dir("alpha");
+        let st1 = seat("one", &ts.id);
+        let st2 = seat("two", &ts.id);
+        let st1_dir = layout::seat_dir(&ts_dir, "one");
+        let st2_dir = layout::seat_dir(&ts_dir, "two");
+        let mut e = EditSet::default();
+        e.put(
+            layout::graph_toml(),
+            b"schema = 1\ninstance_id = \"gr_1\"\n".to_vec(),
+        );
+        e.put(layout::teamspace_record(&ts_dir), toml_bytes(&ts));
+        e.put(layout::seat_record(&st1_dir), toml_bytes(&st1));
+        e.put(layout::seat_record(&st2_dir), toml_bytes(&st2));
+        let head = commit_edits(&store, &e, "seed");
+
+        // First locate populates cache for all seats at `head`.
+        assert_eq!(
+            store
+                .locate(&head, &st1.id.to_any())
+                .unwrap()
+                .unwrap()
+                .folder,
+            st1_dir
+        );
+        assert_eq!(
+            store
+                .locate(&head, &st2.id.to_any())
+                .unwrap()
+                .unwrap()
+                .folder,
+            st2_dir
+        );
+
+        // Overlay with an instruction edit skips seat scan and uses base.locate.
+        let mut ov = Overlay::new(&store, head.clone());
+        ov.put_file(st1_dir.join("AGENTS.md").unwrap(), b"hello".to_vec());
+        assert_eq!(
+            ov.locate(&st1.id.to_any()).unwrap().unwrap().folder,
+            st1_dir
+        );
+        assert_eq!(
+            ov.locate(&crate::model::MemberId::new().to_any()).unwrap(),
+            None
+        );
+
+        // Overlay list_dir handles deletes in subdirectories accurately.
+        ov.delete_file(&layout::seat_record(&st2_dir));
+        let seats_entries = ov.list_dir(&ts_dir.join("seats").unwrap()).unwrap();
+        let names: Vec<_> = seats_entries.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, vec!["one"]);
     }
 }

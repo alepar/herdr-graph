@@ -273,7 +273,16 @@ impl WriterCore {
 
     /// Steps 3-9: recheck, mutation, tree build, commit object, CAS of refs/heads/main.
     fn apply_phase(&self, row: &OpRow, now: Timestamp) -> Result<Phase, Fail> {
-        let _calls = if row.request.kind == crate::model::change::RequestKind::ThreadsReconnect {
+        let op = &row.op;
+        let req = &row.request;
+        let sub = req.args.get("sub").and_then(|v| v.as_str()).unwrap_or("");
+        let namespace_write = req.kind == RequestKind::Bookkeeping
+            && matches!(
+                sub,
+                "channel" | "invitation" | "request_delivery" | "request_ack"
+            );
+        let is_reconnect = req.kind == RequestKind::ThreadsReconnect;
+        let _calls = if is_reconnect {
             Some(
                 crate::threads::namespace::lock(self.store.root(), "threads-calls.lock", true)
                     .map_err(|e| Fail::Infra(e.to_string()))?,
@@ -281,35 +290,35 @@ impl WriterCore {
         } else {
             None
         };
-        let _binding =
-            crate::threads::namespace::lock(self.store.root(), "threads-binding.lock", true)
-                .map_err(|e| Fail::Infra(e.to_string()))?;
-        let op = &row.op;
-        let req = &row.request;
+        let _binding = if is_reconnect || namespace_write {
+            Some(
+                crate::threads::namespace::lock(self.store.root(), "threads-binding.lock", true)
+                    .map_err(|e| Fail::Infra(e.to_string()))?,
+            )
+        } else {
+            None
+        };
         let head = self.store.head()?;
 
-        let current_epoch = crate::threads::namespace::epoch(&self.store.at(&head))?;
-        let sub = req.args.get("sub").and_then(|v| v.as_str()).unwrap_or("");
-        let namespace_write = req.kind == crate::model::change::RequestKind::Bookkeeping
-            && matches!(
-                sub,
-                "channel" | "invitation" | "request_delivery" | "request_ack"
-            );
-        if namespace_write
-            && req
+        if namespace_write {
+            let current_epoch = crate::threads::namespace::epoch(&self.store.at(&head))?;
+            if req
                 .args
                 .get("threads_epoch")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 != current_epoch
-        {
-            let reject = Reject {
-                reason: "stale_threads_epoch".into(),
-                explanation: "old namespace bookkeeping cannot modify current threads state".into(),
-                current_revs: vec![],
-            };
-            self.journal.finish_rejected(op, &reject.into(), now)?;
-            return Ok(Phase::Done(StepOutcome::Rejected(op.clone())));
+            {
+                let reject = Reject {
+                    reason: "stale_threads_epoch".into(),
+                    explanation: "old namespace bookkeeping cannot modify current threads state"
+                        .into(),
+                    current_revs: vec![],
+                };
+                self.journal.finish_rejected(op, &reject.into(), now)?;
+                self.emit(row, OpState::Rejected, None, None);
+                return Ok(Phase::Done(StepOutcome::Rejected(op.clone())));
+            }
         }
 
         if let Some(reject) = self.recheck_relied_on(&head, req)? {
@@ -371,9 +380,7 @@ impl WriterCore {
             let c = commit::create_commit(repo, head_oid, new_tree, &message)?;
             Ok((c, old_tree))
         })?;
-        let cas = self
-            .store
-            .with_repo(|repo| Ok(commit::cas_main(repo, head_oid, new_commit, &message, cfg)))?;
+        let cas = commit::cas_main_store(&self.store, head_oid, new_commit, &message, cfg);
         match cas {
             Ok(()) => Ok(Phase::Committed {
                 commit: new_commit,
@@ -784,6 +791,8 @@ impl WriterCore {
                     let n = self.infra_failures.load(Ordering::SeqCst);
                     if n >= self.cfg.infra_retries {
                         let reason = format!("infrastructure failures: {e}");
+                        *self.pending_halt.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(reason.clone());
                         let _ = self.journal.meta_set(WRITER_HALTED, &reason);
                     } else {
                         let backoff =
@@ -815,23 +824,25 @@ impl Writer for WriterCore {
                 "no mutation registered for {key}"
             )));
         }
-        let head = self
-            .store
-            .head()
-            .map_err(|e| WriterError::Journal(e.to_string()))?;
-        for r in &req.relied_on {
-            match self.store.locate(&head, &r.object) {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    return Err(WriterError::Invalid(format!(
-                        "relied-on object {} does not exist",
-                        r.object
-                    )));
+        if !req.relied_on.is_empty() {
+            let head = self
+                .store
+                .head()
+                .map_err(|e| WriterError::Journal(e.to_string()))?;
+            for r in &req.relied_on {
+                match self.store.locate(&head, &r.object) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        return Err(WriterError::Invalid(format!(
+                            "relied-on object {} does not exist",
+                            r.object
+                        )));
+                    }
+                    Err(e) => return Err(WriterError::Journal(e.to_string())),
                 }
-                Err(e) => return Err(WriterError::Journal(e.to_string())),
             }
+            self.warn_if_queued_conflict(&req);
         }
-        self.warn_if_queued_conflict(&req);
         let op = self
             .journal
             .admit(&req, self.clock.now())

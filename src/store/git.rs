@@ -1,6 +1,6 @@
 //! `GitStore`: committed-revision reads over git2. Never reads the working tree.
 use super::tree::{CommitView, Edit, EditSet};
-use crate::model::{AnyId, BlobHash, CommitId};
+use crate::model::{AnyId, BlobHash, CommitId, IdKind};
 use crate::ports::store::{DirEntry, EntryKind, ObjectLocation, RepoPath, Store, StoreError};
 use git2::build::TreeUpdateBuilder;
 use git2::{FileMode, ObjectType, Oid, Repository};
@@ -177,6 +177,12 @@ impl Store for GitStore {
     }
 
     fn locate(&self, at: &CommitId, id: &AnyId) -> Result<Option<ObjectLocation>, StoreError> {
+        if matches!(
+            id.kind(),
+            IdKind::NativeSession | IdKind::Member | IdKind::Effect | IdKind::Plan
+        ) {
+            return Ok(None);
+        }
         let key = (at.clone(), id.clone());
         if let Some(hit) = self
             .locate_cache
@@ -186,18 +192,58 @@ impl Store for GitStore {
         {
             return Ok(hit.clone());
         }
-        let found = super::layout::locate(
-            &CommitView {
-                store: self,
-                at: at.clone(),
-            },
-            id,
-        )?;
+        let view = CommitView {
+            store: self,
+            at: at.clone(),
+        };
+        let mut discovered: Vec<(AnyId, ObjectLocation)> = Vec::new();
+        let found = match id.kind() {
+            IdKind::Teamspace => {
+                let items = super::layout::list_teamspaces(&view)?;
+                let found = items
+                    .iter()
+                    .find(|(loc, _)| &loc.id == id)
+                    .map(|(loc, _)| loc.clone());
+                discovered.extend(items.into_iter().map(|(loc, _)| (loc.id.clone(), loc)));
+                found
+            }
+            IdKind::Seat => {
+                let items = super::layout::all_seats(&view)?;
+                let found = items
+                    .iter()
+                    .find(|(loc, _)| &loc.id == id)
+                    .map(|(loc, _)| loc.clone());
+                discovered.extend(items.into_iter().map(|(loc, _)| (loc.id.clone(), loc)));
+                found
+            }
+            IdKind::Clone => {
+                let items = super::layout::all_clones(&view)?;
+                let found = items
+                    .iter()
+                    .find(|(loc, _)| &loc.id == id)
+                    .map(|(loc, _)| loc.clone());
+                discovered.extend(items.into_iter().map(|(loc, _)| (loc.id.clone(), loc)));
+                found
+            }
+            IdKind::Template => {
+                let items = super::layout::list_templates(&view)?;
+                let found = items
+                    .iter()
+                    .find(|(loc, _)| &loc.id == id)
+                    .map(|(loc, _)| loc.clone());
+                discovered.extend(items.into_iter().map(|(loc, _)| (loc.id.clone(), loc)));
+                found
+            }
+            _ => super::layout::scan_locate(&view, id)?,
+        };
         let mut cache = self.locate_cache.lock().unwrap_or_else(|e| e.into_inner());
-        if cache.len() > LOCATE_CACHE_MAX {
+        if cache.len() + discovered.len() > LOCATE_CACHE_MAX {
             cache.clear();
         }
-        cache.insert(key, found.clone());
+        for (loc_id, loc) in discovered {
+            cache.entry((at.clone(), loc_id)).or_insert(Some(loc));
+        }
+        cache.entry(key).or_insert_with(|| found.clone());
         Ok(found)
     }
 }

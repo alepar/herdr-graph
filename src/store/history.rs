@@ -4,11 +4,10 @@ use crate::model::action::ActionRecord;
 use crate::model::operation::OperationRecord;
 use crate::model::{ActionId, CommitId, OpId, Timestamp};
 use crate::ports::store::{RepoPath, StoreError};
-use crate::store::GitStore;
-use crate::undo::candidates::read_action;
+use crate::store::{GitStore, layout};
 use git2::{Delta, Oid, Repository};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
 /// The `Graph-Op:` / `Graph-Action:` trailers of one commit message.
@@ -122,46 +121,55 @@ impl<'s> HistoryWalker<'s> {
         self.max_scan
     }
 
-    /// Up to `max_scan` commit ids newest first (first-parent, lazily: no sort that would force the whole
-    /// history to be read before the first id), and whether older ones were left. Ids only, so the repo lock
-    /// is not held while a caller's callback reads the store.
-    fn commits(&self) -> Result<(Vec<Oid>, bool), StoreError> {
-        let from = Oid::from_str(&self.from.0)
-            .map_err(|_| StoreError::UnknownCommit(self.from.0.clone()))?;
-        let cap = self.max_scan;
-        self.store.with_repo(|repo| {
-            let mut walk = repo.revwalk()?;
-            walk.simplify_first_parent()?;
-            walk.push(from)?;
-            let mut ids = Vec::new();
-            let mut more = false;
-            for oid in walk {
-                if ids.len() == cap {
-                    more = true;
-                    break;
-                }
-                ids.push(oid?);
-            }
-            Ok((ids, more))
-        })
-    }
-
     /// Newest first from `from`. Calls `f` per commit until it returns `ControlFlow::Break(())`, the cap, or
     /// the root. `stopped_early` is true only when the cap was reached with older commits left unscanned.
     pub fn walk(
         &self,
         mut f: impl FnMut(&Change) -> ControlFlow<()>,
     ) -> Result<ScanReport, StoreError> {
-        let (ids, more) = self.commits()?;
-        let mut scanned = 0;
-        for oid in ids {
-            let change = self.store.with_repo(|repo| change_at(repo, oid))?;
-            scanned += 1;
-            if f(&change).is_break() {
-                return Ok(self.report(scanned, false));
+        const WALK_BATCH: usize = 64;
+        let from = Oid::from_str(&self.from.0)
+            .map_err(|_| StoreError::UnknownCommit(self.from.0.clone()))?;
+        if self.max_scan == 0 {
+            self.store.with_repo(|repo| {
+                repo.find_commit(from)?;
+                Ok(())
+            })?;
+            return Ok(self.report(0, true));
+        }
+        let mut cursor = Some(from);
+        let mut scanned = 0usize;
+        while let Some(start) = cursor.take() {
+            let remaining = self.max_scan - scanned;
+            if remaining == 0 {
+                return Ok(self.report(scanned, true));
+            }
+            let want = remaining.min(WALK_BATCH);
+            let (batch, next_cursor) = self.store.with_repo(|repo| {
+                let mut walk = repo.revwalk()?;
+                walk.simplify_first_parent()?;
+                walk.push(start)?;
+                let mut out = Vec::with_capacity(want);
+                let mut next = None;
+                for oid in walk {
+                    let oid = oid?;
+                    if out.len() == want {
+                        next = Some(oid);
+                        break;
+                    }
+                    out.push(change_at(repo, oid)?);
+                }
+                Ok((out, next))
+            })?;
+            cursor = next_cursor;
+            for change in &batch {
+                scanned += 1;
+                if f(change).is_break() {
+                    return Ok(self.report(scanned, false));
+                }
             }
         }
-        Ok(self.report(scanned, more))
+        Ok(self.report(scanned, false))
     }
 
     fn report(&self, scanned: usize, stopped_early: bool) -> ScanReport {
@@ -178,35 +186,44 @@ impl<'s> HistoryWalker<'s> {
         &self,
         paths: &[RepoPath],
     ) -> Result<BTreeMap<RepoPath, Touch>, StoreError> {
-        let (ids, _) = self.commits()?;
-        let mut found: BTreeMap<RepoPath, Touch> = BTreeMap::new();
-        for oid in ids {
-            if found.len() == paths.len() {
-                break;
-            }
-            let (touch, changed) = self.store.with_repo(|repo| {
+        let targets: BTreeSet<RepoPath> = paths.iter().cloned().collect();
+        if targets.is_empty() || self.max_scan == 0 {
+            return Ok(BTreeMap::new());
+        }
+        let from = Oid::from_str(&self.from.0)
+            .map_err(|_| StoreError::UnknownCommit(self.from.0.clone()))?;
+        let cap = self.max_scan;
+        self.store.with_repo(|repo| {
+            let mut walk = repo.revwalk()?;
+            walk.simplify_first_parent()?;
+            walk.push(from)?;
+            let mut found: BTreeMap<RepoPath, Touch> = BTreeMap::new();
+            for (scanned, oid) in walk.enumerate() {
+                if scanned >= cap || found.len() == targets.len() {
+                    break;
+                }
+                let oid = oid?;
                 let commit = repo.find_commit(oid)?;
-                Ok((
-                    Touch {
-                        commit: CommitId(oid.to_string()),
-                        at: commit_time(&commit),
-                    },
-                    changed_paths(repo, &commit)?,
-                ))
-            })?;
-            for p in paths {
-                if !found.contains_key(p) && changed.iter().any(|c| is_under(c, p)) {
-                    found.insert(p.clone(), touch.clone());
+                let changed = changed_paths(repo, &commit)?;
+                let mut touch: Option<Touch> = None;
+                for p in &targets {
+                    if !found.contains_key(p) && changed.iter().any(|c| is_under(c, p)) {
+                        let t = touch.get_or_insert_with(|| Touch {
+                            commit: CommitId(oid.to_string()),
+                            at: commit_time(&commit),
+                        });
+                        found.insert(p.clone(), t.clone());
+                    }
                 }
             }
-        }
-        Ok(found)
+            Ok(found)
+        })
     }
 
     /// The action's record at `from` (the pinned HEAD), for undoable/undone; `None` when it no longer exists
     /// there (or does not parse).
     pub fn action_at_head(&self, act: &ActionId) -> Result<Option<ActionRecord>, StoreError> {
-        match read_action(&self.store.at(&self.from), act) {
+        match layout::read_action(&self.store.at(&self.from), act) {
             Err(StoreError::Corrupt { .. }) => Ok(None),
             other => other,
         }
@@ -567,6 +584,50 @@ mod tests {
         assert_eq!(t[&rp("rules/gone.md")].commit, deleted);
         assert_eq!(t[&rp("rules")].commit, deleted);
         assert_ne!(t[&rp("rules/gone.md")].commit, added);
+    }
+
+    #[test]
+    fn walk_streams_across_batches_and_last_touches_dedups() {
+        let (fx, ids) = linear(70);
+        let head = fx.store.head().unwrap();
+        let mut seen = Vec::new();
+        let rep = HistoryWalker::new(&fx.store, &head, 200)
+            .walk(|c| {
+                seen.push(c.commit.clone());
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert_eq!(seen.len(), 71);
+        assert_eq!(seen[0], ids[69]);
+        assert!(!rep.stopped_early);
+
+        // Early break inside second batch stops accurately.
+        let mut count = 0;
+        let rep = HistoryWalker::new(&fx.store, &head, 200)
+            .walk(|_| {
+                count += 1;
+                if count == 66 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .unwrap();
+        assert_eq!((count, rep.scanned, rep.stopped_early), (66, 66, false));
+
+        // Exact cap with older commits remaining sets stopped_early = true.
+        let rep = HistoryWalker::new(&fx.store, &head, 65)
+            .walk(|_| ControlFlow::Continue(()))
+            .unwrap();
+        assert_eq!((rep.scanned, rep.stopped_early), (65, true));
+
+        // Empty and duplicate paths in last_touches.
+        let w = HistoryWalker::new(&fx.store, &head, 100);
+        assert!(w.last_touches(&[]).unwrap().is_empty());
+        let dup = w
+            .last_touches(&[rp("teamspaces"), rp("teamspaces")])
+            .unwrap();
+        assert_eq!(dup[&rp("teamspaces")].commit, ids[69]);
     }
 
     #[test]

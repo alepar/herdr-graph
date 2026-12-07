@@ -68,7 +68,7 @@ pub struct AffectedSeat {
     pub name: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum InstructionError {
     #[error("usage: {0}")]
     Usage(String),
@@ -90,39 +90,6 @@ pub enum InstructionError {
     Ambiguous(String),
     #[error(transparent)]
     Store(#[from] StoreError),
-}
-
-impl PartialEq for StoreError {
-    fn eq(&self, other: &Self) -> bool {
-        self.to_string() == other.to_string()
-    }
-}
-impl Eq for StoreError {}
-impl Clone for StoreError {
-    fn clone(&self) -> Self {
-        match self {
-            Self::NoInstance(p) => Self::NoInstance(p.clone()),
-            Self::UnknownCommit(s) => Self::UnknownCommit(s.clone()),
-            Self::InvalidPath(s) => Self::InvalidPath(s.clone()),
-            Self::Corrupt { path, reason } => Self::Corrupt {
-                path: path.clone(),
-                reason: reason.clone(),
-            },
-            Self::Git(s) => Self::Git(s.clone()),
-            Self::Io(e) => Self::Io(std::io::Error::new(e.kind(), e.to_string())),
-            Self::Integrity {
-                holder,
-                field,
-                target,
-                reason,
-            } => Self::Integrity {
-                holder: holder.clone(),
-                field: field.clone(),
-                target: target.clone(),
-                reason: reason.clone(),
-            },
-        }
-    }
 }
 
 /// Why a name or text is not admissible as an instruction source; `Display` is the reason.
@@ -471,44 +438,57 @@ pub fn affected_seats(
     scope: &InstructionScope,
 ) -> Result<Vec<AffectedSeat>, InstructionError> {
     let live = |l: Lifecycle| l != Lifecycle::Retired;
-    let seats = layout::all_seats(tree)?;
     let mut out: Vec<AffectedSeat> = match scope {
         InstructionScope::Global => {
-            let live_ts: Vec<TeamspaceId> = layout::list_teamspaces(tree)?
-                .into_iter()
-                .filter(|(_, t)| live(t.lifecycle))
-                .map(|(_, t)| t.id)
-                .collect();
+            let mut seats = Vec::new();
+            for (ts_loc, t) in layout::list_teamspaces(tree)? {
+                if !live(t.lifecycle) {
+                    continue;
+                }
+                for (_, s) in layout::list_seats(tree, &ts_loc.folder)? {
+                    if live(s.lifecycle) && s.teamspace == t.id {
+                        seats.push(AffectedSeat {
+                            id: s.id,
+                            name: s.name,
+                        });
+                    }
+                }
+            }
             seats
+        }
+        InstructionScope::Teamspace(id) => {
+            let Some(ts_loc) = layout::locate(tree, &id.to_any())? else {
+                return Ok(Vec::new());
+            };
+            layout::list_seats(tree, &ts_loc.folder)?
                 .into_iter()
-                .filter(|(_, s)| live(s.lifecycle) && live_ts.contains(&s.teamspace))
+                .filter(|(_, s)| live(s.lifecycle) && &s.teamspace == id)
                 .map(|(_, s)| AffectedSeat {
                     id: s.id,
                     name: s.name,
                 })
                 .collect()
         }
-        InstructionScope::Teamspace(id) => seats
-            .into_iter()
-            .filter(|(_, s)| live(s.lifecycle) && &s.teamspace == id)
-            .map(|(_, s)| AffectedSeat {
-                id: s.id,
-                name: s.name,
-            })
-            .collect(),
-        InstructionScope::Seat(id) => vec![
-            seats
-                .into_iter()
-                .find(|(_, s)| &s.id == id)
-                .map(|(_, s)| AffectedSeat {
-                    id: s.id,
-                    name: s.name,
-                })
-                .ok_or_else(|| InstructionError::UnknownTarget {
+        InstructionScope::Seat(id) => {
+            let Some(loc) = layout::locate(tree, &id.to_any())? else {
+                return Err(InstructionError::UnknownTarget {
                     what: "seat".to_owned(),
                     target: id.to_string(),
-                })?,
-        ],
+                });
+            };
+            let s = crate::store::record::read_toml::<crate::model::seat::SeatRecord>(
+                tree,
+                &loc.record_path,
+            )?
+            .ok_or_else(|| InstructionError::UnknownTarget {
+                what: "seat".to_owned(),
+                target: id.to_string(),
+            })?;
+            vec![AffectedSeat {
+                id: s.id,
+                name: s.name,
+            }]
+        }
     };
     out.sort_by(|a, b| {
         a.name

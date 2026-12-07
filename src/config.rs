@@ -1,10 +1,12 @@
 //! Instance location chain (HERDR_GRAPH_INSTANCE → plugin config-dir → ~/.config/herdr-graph) (spec §1). Owned by hg-zmi.4.
 use crate::herdr::isolation::tripwire;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 pub const ENV_INSTANCE: &str = "HERDR_GRAPH_INSTANCE";
 /// Unix socket paths must stay below the platform limit (104 bytes on macOS).
@@ -83,6 +85,34 @@ pub fn locate_instance(
     Some(found)
 }
 
+#[derive(Clone, Copy)]
+enum ConfigFileKind {
+    Plugin,
+    User,
+}
+
+fn read_from_config_chain(
+    env: &Env,
+    plugin_config_dir: &dyn Fn(&Env) -> Option<PathBuf>,
+    key: &str,
+    what: &str,
+) -> Option<(PathBuf, PathBuf, ConfigFileKind)> {
+    if let Some(dir) = plugin_config_dir(env) {
+        let cfg = dir.join("config.toml");
+        tripwire(&cfg, what);
+        if let Some(val) = read_config_path_key(&cfg, key) {
+            return Some((val, cfg, ConfigFileKind::Plugin));
+        }
+    }
+    if let Some(home) = &env.home {
+        let cfg = user_config_path(home);
+        if let Some(val) = read_config_path_key(&cfg, key) {
+            return Some((val, cfg, ConfigFileKind::User));
+        }
+    }
+    None
+}
+
 fn locate_instance_untripped(
     env: &Env,
     plugin_config_dir: &dyn Fn(&Env) -> Option<PathBuf>,
@@ -90,51 +120,98 @@ fn locate_instance_untripped(
     if let Some(i) = &env.instance {
         return Some((PathBuf::from(i), InstanceSource::EnvVar));
     }
-    if let Some(dir) = plugin_config_dir(env) {
-        let cfg = dir.join("config.toml");
-        tripwire(&cfg, "locate_instance: plugin config");
-        if let Some(root) = read_instance_key(&cfg) {
-            return Some((root, InstanceSource::PluginConfig(cfg)));
-        }
-    }
-    if let Some(home) = &env.home {
-        let cfg = user_config_path(home);
-        if let Some(root) = read_instance_key(&cfg) {
-            return Some((root, InstanceSource::UserConfig(cfg)));
-        }
-    }
-    None
+    let (root, cfg, kind) = read_from_config_chain(
+        env,
+        plugin_config_dir,
+        "instance",
+        "locate_instance: plugin config",
+    )?;
+    let src = match kind {
+        ConfigFileKind::Plugin => InstanceSource::PluginConfig(cfg),
+        ConfigFileKind::User => InstanceSource::UserConfig(cfg),
+    };
+    Some((root, src))
 }
+
+type PluginConfigDirKey = (
+    PathBuf,
+    Option<(Option<SystemTime>, u64)>,
+    Option<PathBuf>,
+    Option<PathBuf>,
+);
 
 /// Runs `$HERDR_BIN_PATH plugin config-dir herdr-graph` (2 s timeout), returns trimmed stdout as a path.
 pub fn plugin_config_dir_via_herdr(env: &Env) -> Option<PathBuf> {
+    static CACHE: OnceLock<Mutex<HashMap<PluginConfigDirKey, Option<PathBuf>>>> = OnceLock::new();
+    const BACKOFF_MS: [u64; 5] = [1, 2, 5, 10, 20];
+
     let bin = env.herdr_bin.as_ref()?;
-    let mut child = Command::new(bin)
+    let bin_path = PathBuf::from(bin);
+    let stamp = std::fs::metadata(&bin_path)
+        .ok()
+        .map(|m| (m.modified().ok(), m.len()));
+    let key = (bin_path, stamp, env.home.clone(), env.herdr_socket.clone());
+
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        if let Some(dir) = hit {
+            tripwire(dir, "plugin_config_dir_via_herdr");
+        }
+        return hit.clone();
+    }
+
+    let mut child = match Command::new(bin)
         .args(["plugin", "config-dir", "herdr-graph"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .ok()?;
+    {
+        Ok(c) => c,
+        Err(_) => {
+            cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, None);
+            return None;
+        }
+    };
     let deadline = Instant::now() + Duration::from_secs(2);
+    let mut step = 0usize;
     loop {
         match child.try_wait().ok()? {
             Some(status) if status.success() => break,
-            Some(_) => return None,
+            Some(_) => {
+                cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key, None);
+                return None;
+            }
             None if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
                 return None;
             }
-            None => std::thread::sleep(Duration::from_millis(20)),
+            None => {
+                let ms = BACKOFF_MS[step.min(BACKOFF_MS.len() - 1)];
+                step += 1;
+                std::thread::sleep(Duration::from_millis(ms));
+            }
         }
     }
     let mut out = String::new();
     std::io::Read::read_to_string(&mut child.stdout.take()?, &mut out).ok()?;
     let out = out.trim();
-    let dir = (!out.is_empty()).then(|| PathBuf::from(out))?;
-    tripwire(&dir, "plugin_config_dir_via_herdr");
-    Some(dir)
+    let dir = (!out.is_empty()).then(|| PathBuf::from(out));
+    if let Some(d) = &dir {
+        tripwire(d, "plugin_config_dir_via_herdr");
+    }
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, dir.clone());
+    dir
 }
 
 /// `instance = "<abs path>"` from a config.toml; None when missing, unparsable, empty or relative.
@@ -156,13 +233,13 @@ pub fn read_threads_state_dir(
     env: &Env,
     plugin_config_dir: &dyn Fn(&Env) -> Option<PathBuf>,
 ) -> Option<PathBuf> {
-    const KEY: &str = "threads_state_dir";
-    if let Some(dir) = plugin_config_dir(env)
-        && let Some(p) = read_config_path_key(&dir.join("config.toml"), KEY)
-    {
-        return Some(p);
-    }
-    read_config_path_key(&user_config_path(env.home.as_ref()?), KEY)
+    let (val, _, _) = read_from_config_chain(
+        env,
+        plugin_config_dir,
+        "threads_state_dir",
+        "read_threads_state_dir: plugin config",
+    )?;
+    Some(val)
 }
 
 pub fn user_config_path(home: &Path) -> PathBuf {

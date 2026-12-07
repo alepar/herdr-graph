@@ -24,11 +24,14 @@ pub fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(s.len() * 3 / 4);
     let (mut acc, mut bits) = (0u32, 0u32);
     for c in s.bytes() {
-        let v = B64
-            .iter()
-            .position(|&b| b == c)
-            .ok_or_else(|| format!("invalid base64 character {:?}", c as char))?
-            as u32;
+        let v = match c {
+            b'A'..=b'Z' => u32::from(c - b'A'),
+            b'a'..=b'z' => u32::from(c - b'a' + 26),
+            b'0'..=b'9' => u32::from(c - b'0' + 52),
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err(format!("invalid base64 character {:?}", c as char)),
+        };
         acc = (acc << 6) | v;
         bits += 6;
         if bits >= 8 {

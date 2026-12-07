@@ -615,3 +615,66 @@ fn reassign_requester_admits_follow_up_for_committed_and_admitted() {
     assert_eq!(j.get(&rejected).unwrap().unwrap().request.requester, who);
     assert_eq!(follow_ups(&j), 2, "no follow-up for a rejected op");
 }
+
+#[test]
+fn meta_prefix_escapes_wildcards_and_sorts() {
+    let (_t, j) = open();
+    j.meta_set("a_b:1", "one").unwrap();
+    j.meta_set("a_b:2", "two").unwrap();
+    j.meta_set("axb:3", "three").unwrap();
+    j.meta_set("a%b:4", "four").unwrap();
+    assert_eq!(
+        j.meta_prefix("a_b:").unwrap(),
+        vec![
+            ("a_b:1".into(), "one".into()),
+            ("a_b:2".into(), "two".into()),
+        ]
+    );
+    assert_eq!(
+        j.meta_prefix("a%b:").unwrap(),
+        vec![("a%b:4".into(), "four".into())]
+    );
+}
+
+#[test]
+fn effect_status_counts_groups_by_status() {
+    let (_t, j) = open();
+    let op = j.admit(&req("a"), t0()).unwrap();
+    let s1 = SeatId::new().to_any();
+    let s2 = SeatId::new().to_any();
+    j.upsert_effect(&effect(&op, &s1, 1, EffectStatus::Pending))
+        .unwrap();
+    j.upsert_effect(&effect(&op, &s2, 1, EffectStatus::Pending))
+        .unwrap();
+    j.upsert_effect(&effect(&op, &s1, 2, EffectStatus::Done))
+        .unwrap();
+    let counts = j.effect_status_counts().unwrap();
+    assert_eq!(counts.get(&EffectStatus::Pending), Some(&2));
+    assert_eq!(counts.get(&EffectStatus::Done), Some(&1));
+    assert_eq!(counts.get(&EffectStatus::Failed), None);
+}
+
+#[test]
+fn journal_open_upgrades_user_version_and_is_reopenable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("journal.sqlite3");
+    {
+        let j = Journal::open(&path).unwrap();
+        let ver: u32 = j
+            .conn()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 2);
+    }
+    let j = Journal::open(&path).unwrap();
+    let idx: Option<String> = j
+        .conn()
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type='index' AND name='ops_committed_plan'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap();
+    assert_eq!(idx.as_deref(), Some("ops_committed_plan"));
+}

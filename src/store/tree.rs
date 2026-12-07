@@ -1,15 +1,32 @@
 //! Read-only tree views and the pending-edit overlay used by writer mutations.
 use super::layout;
 use super::record::{Record, parse_toml, to_toml_bytes};
-use crate::model::{AnyId, CommitId};
+use crate::model::{AnyId, CommitId, IdKind};
 use crate::ports::store::{DirEntry, EntryKind, ObjectLocation, RepoPath, Store, StoreError};
 use serde::de::DeserializeOwned;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+struct AsTree<'a, T: ?Sized>(&'a T);
+
+impl<T: TreeRead + ?Sized> TreeRead for AsTree<'_, T> {
+    fn read_file(&self, p: &RepoPath) -> Result<Option<Vec<u8>>, StoreError> {
+        self.0.read_file(p)
+    }
+    fn list_dir(&self, p: &RepoPath) -> Result<Vec<DirEntry>, StoreError> {
+        self.0.list_dir(p)
+    }
+    fn locate(&self, id: &AnyId) -> Result<Option<ObjectLocation>, StoreError> {
+        self.0.locate(id)
+    }
+}
+
 pub trait TreeRead {
     fn read_file(&self, p: &RepoPath) -> Result<Option<Vec<u8>>, StoreError>;
     fn list_dir(&self, p: &RepoPath) -> Result<Vec<DirEntry>, StoreError>;
+    fn locate(&self, id: &AnyId) -> Result<Option<ObjectLocation>, StoreError> {
+        layout::scan_locate(&AsTree(self), id)
+    }
 }
 
 /// Any Store at one commit.
@@ -24,6 +41,9 @@ impl TreeRead for CommitView<'_> {
     }
     fn list_dir(&self, p: &RepoPath) -> Result<Vec<DirEntry>, StoreError> {
         self.store.list_dir(&self.at, p)
+    }
+    fn locate(&self, id: &AnyId) -> Result<Option<ObjectLocation>, StoreError> {
+        self.store.locate(&self.at, id)
     }
 }
 
@@ -54,6 +74,41 @@ impl EditSet {
     }
     pub fn len(&self) -> usize {
         self.0.len()
+    }
+}
+
+fn is_under_dir(dir: &RepoPath, path: &RepoPath) -> bool {
+    let d = dir.as_str();
+    if d.is_empty() {
+        return true;
+    }
+    path.as_str()
+        .strip_prefix(d)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn affects_locate(kind: IdKind, path: &RepoPath) -> bool {
+    let s = path.as_str();
+    match kind {
+        IdKind::Graph => s == "graph.toml",
+        IdKind::Teamspace => s.ends_with("/teamspace.toml"),
+        IdKind::Seat => s.ends_with("/seat.toml") || s.ends_with("/teamspace.toml"),
+        IdKind::Clone => {
+            s.ends_with("/clone.toml")
+                || s.ends_with("/seat.toml")
+                || s.ends_with("/teamspace.toml")
+        }
+        IdKind::Template => s.ends_with("/template.toml"),
+        IdKind::Application => s.starts_with("applications/"),
+        IdKind::Request => {
+            s.starts_with("requests/") || s.starts_with("mutations/transcript-processing/")
+        }
+        IdKind::Transcript => s.starts_with("transcripts/"),
+        IdKind::Action => s.starts_with("actions/") || s.starts_with("mutations/undoable-actions/"),
+        IdKind::Operation => {
+            s.starts_with("operations/") || s.starts_with("mutations/graph-changes/")
+        }
+        IdKind::NativeSession | IdKind::Member | IdKind::Effect | IdKind::Plan => false,
     }
 }
 
@@ -209,8 +264,50 @@ impl<'a> Overlay<'a> {
         Ok(moved)
     }
 
+    fn has_delete_under(&self, dir: &RepoPath) -> bool {
+        self.edits
+            .iter()
+            .any(|(p, e)| matches!(e, Edit::Delete) && is_under_dir(dir, p))
+    }
+
+    fn has_live_base_file_under(&self, dir: &RepoPath) -> Result<bool, StoreError> {
+        if !self.has_delete_under(dir) {
+            return Ok(true);
+        }
+        for e in self.base.list_dir(dir)? {
+            let child = dir.join(&e.name)?;
+            match e.kind {
+                EntryKind::Dir => {
+                    if self.has_live_base_file_under(&child)? {
+                        return Ok(true);
+                    }
+                }
+                _ => {
+                    if !matches!(self.edits.get(&child), Some(Edit::Delete)) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn dir_is_live(&self, dir: &RepoPath) -> Result<bool, StoreError> {
+        if !self.has_delete_under(dir) {
+            return Ok(true);
+        }
+        if self
+            .edits
+            .iter()
+            .any(|(p, e)| matches!(e, Edit::Put(_)) && is_under_dir(dir, p))
+        {
+            return Ok(true);
+        }
+        self.has_live_base_file_under(dir)
+    }
+
     pub fn locate(&self, id: &AnyId) -> Result<Option<ObjectLocation>, StoreError> {
-        layout::locate(self, id)
+        <Self as TreeRead>::locate(self, id)
     }
     pub fn edits(&self) -> &EditSet {
         &self.edits
@@ -234,7 +331,7 @@ impl TreeRead for Overlay<'_> {
         for e in self.base.list_dir(p)? {
             let child = p.join(&e.name)?;
             let live = match e.kind {
-                EntryKind::Dir => !self.files_under(&child)?.is_empty(),
+                EntryKind::Dir => self.dir_is_live(&child)?,
                 _ => !matches!(self.edits.get(&child), Some(Edit::Delete)),
             };
             if live {
@@ -260,5 +357,19 @@ impl TreeRead for Overlay<'_> {
             .into_iter()
             .map(|(name, kind)| DirEntry { name, kind })
             .collect())
+    }
+
+    fn locate(&self, id: &AnyId) -> Result<Option<ObjectLocation>, StoreError> {
+        let kind = id.kind();
+        if matches!(
+            kind,
+            IdKind::NativeSession | IdKind::Member | IdKind::Effect | IdKind::Plan
+        ) {
+            return Ok(None);
+        }
+        if self.edits.is_empty() || !self.edits.iter().any(|(p, _)| affects_locate(kind, p)) {
+            return self.base.locate(id);
+        }
+        layout::scan_locate(self, id)
     }
 }

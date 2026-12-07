@@ -4,7 +4,7 @@ use crate::model::{CommitId, OpId, Timestamp};
 use crate::ports::store::StoreError;
 use git2::{Delta, ObjectType, Oid, Repository};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 fn git_err(e: git2::Error) -> StoreError {
@@ -38,17 +38,18 @@ fn view_rev_file(root: &Path) -> PathBuf {
     local_dir(root).join("view_rev")
 }
 
-/// Blob oid of the bytes currently on disk, None if the path is not a regular file.
-fn disk_blob(path: &Path) -> Result<Option<Oid>, StoreError> {
+/// `(blob_oid, exists)` for the path currently on disk. `blob_oid` is `Some` only for regular files.
+fn disk_state(path: &Path) -> Result<(Option<Oid>, bool), StoreError> {
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.is_file() => {
             let bytes = std::fs::read(path)?;
-            Ok(Some(
-                Oid::hash_object(ObjectType::Blob, &bytes).map_err(git_err)?,
+            Ok((
+                Some(Oid::hash_object(ObjectType::Blob, &bytes).map_err(git_err)?),
+                true,
             ))
         }
-        Ok(_) => Ok(None),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Ok(_) => Ok((None, true)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((None, false)),
         Err(e) => Err(e.into()),
     }
 }
@@ -81,6 +82,7 @@ pub fn fast_forward(
         .map_err(git_err)?;
     let mut report = FfReport::default();
     let mut deleted_dirs: BTreeSet<String> = BTreeSet::new();
+    let mut cached_disk: HashMap<String, (Option<Oid>, bool)> = HashMap::new();
 
     for delta in diff.deltas() {
         let (old_f, new_f) = (delta.old_file(), delta.new_file());
@@ -88,16 +90,23 @@ pub fn fast_forward(
             continue;
         };
         let disk = root.join(rel);
-        let on_disk = disk_blob(&disk)?;
+        let state = disk_state(&disk)?;
+        let on_disk = state.0;
         match delta.status() {
             Delta::Deleted => {
                 match on_disk {
-                    None => {}
+                    None => {
+                        cached_disk.insert(rel.to_owned(), state);
+                    }
                     Some(h) if h == old_f.id() => {
                         std::fs::remove_file(&disk)?;
                         report.updated.push(rel.to_owned());
+                        cached_disk.insert(rel.to_owned(), (None, false));
                     }
-                    Some(_) => report.dirty.push(rel.to_owned()),
+                    Some(_) => {
+                        report.dirty.push(rel.to_owned());
+                        cached_disk.insert(rel.to_owned(), state);
+                    }
                 }
                 let mut dir = Path::new(rel).parent();
                 while let Some(d) = dir.filter(|d| !d.as_os_str().is_empty()) {
@@ -114,10 +123,12 @@ pub fn fast_forward(
                     Some(h) => delta.status() == Delta::Modified && h == old_f.id(),
                 };
                 if on_disk == Some(new_f.id()) {
+                    cached_disk.insert(rel.to_owned(), state);
                     continue;
                 }
                 if !writable {
                     report.dirty.push(rel.to_owned());
+                    cached_disk.insert(rel.to_owned(), state);
                     continue;
                 }
                 let blob = repo.find_blob(new_f.id()).map_err(git_err)?;
@@ -129,6 +140,7 @@ pub fn fast_forward(
                     &disk,
                     blob.content(),
                 )?;
+                cached_disk.insert(rel.to_owned(), (Some(new_f.id()), true));
                 report.updated.push(rel.to_owned());
             }
             _ => {}
@@ -161,10 +173,11 @@ pub fn fast_forward(
                 std::fs::create_dir_all(parent)?;
             }
             std::fs::rename(&f, &dest)?;
-            report.orphaned.push((
-                rel.to_string_lossy().into_owned(),
-                dest.to_string_lossy().into_owned(),
-            ));
+            let rel_str = rel.to_string_lossy().into_owned();
+            cached_disk.insert(rel_str.clone(), (None, false));
+            report
+                .orphaned
+                .push((rel_str, dest.to_string_lossy().into_owned()));
         }
         std::fs::remove_dir_all(&abs)?;
     }
@@ -178,19 +191,21 @@ pub fn fast_forward(
     // Retain per-op entries for unresolved paths so notifications keep their
     // idempotency keys, but remove markers whose disk content now matches main.
     let unresolved = |path: &str| -> Result<bool, StoreError> {
-        let disk = root.join(path);
+        let (blob, exists) = match cached_disk.get(path) {
+            Some(&s) => s,
+            None => disk_state(&root.join(path))?,
+        };
         let expected = new_tree
             .get_path(Path::new(path))
             .ok()
             .filter(|e| e.kind() == Some(ObjectType::Blob))
             .map(|e| e.id());
-        Ok(disk_blob(&disk)? != expected
-            || (expected.is_none() && std::fs::symlink_metadata(&disk).is_ok()))
+        Ok(blob != expected || (expected.is_none() && exists))
     };
     let mut entries = Vec::new();
-    for entry in dirty_entries {
+    for entry in &dirty_entries {
         if unresolved(&entry.path)? {
-            entries.push(entry);
+            entries.push(entry.clone());
         }
     }
     let mut active_dirty = Vec::new();
@@ -211,13 +226,15 @@ pub fn fast_forward(
         }
     }
     report.dirty = active_dirty;
-    let mut bytes = Vec::new();
-    for entry in entries {
-        serde_json::to_writer(&mut bytes, &entry)
-            .map_err(|e| StoreError::Io(std::io::Error::other(e)))?;
-        bytes.push(b'\n');
+    if entries != dirty_entries {
+        let mut bytes = Vec::new();
+        for entry in &entries {
+            serde_json::to_writer(&mut bytes, entry)
+                .map_err(|e| StoreError::Io(std::io::Error::other(e)))?;
+            bytes.push(b'\n');
+        }
+        crate::fsutil::write_atomic(&dirty_file(root), &bytes)?;
     }
-    crate::fsutil::write_atomic(&dirty_file(root), &bytes)?;
     crate::fsutil::write_atomic(&view_rev_file(root), commit.0.as_bytes())?;
     Ok(report)
 }

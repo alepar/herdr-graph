@@ -61,10 +61,35 @@ pub fn cas_main(
     message: &str,
     cfg: &WriterConfig,
 ) -> Result<(), CasError> {
+    cas_main_retry(message, cfg, |msg| cas_main_once(repo, expected, new, msg))
+}
+
+/// Like [`cas_main`], but acquires `store`'s repo mutex only for each ref-transaction attempt,
+/// never across the retry backoff sleep.
+pub fn cas_main_store(
+    store: &crate::store::GitStore,
+    expected: Oid,
+    new: Oid,
+    message: &str,
+    cfg: &WriterConfig,
+) -> Result<(), CasError> {
+    cas_main_retry(message, cfg, |msg| {
+        match store.with_repo(|repo| Ok(cas_main_once(repo, expected, new, msg))) {
+            Ok(res) => res,
+            Err(e) => Err(CasError::Git(git2::Error::from_str(&e.to_string()))),
+        }
+    })
+}
+
+fn cas_main_retry(
+    message: &str,
+    cfg: &WriterConfig,
+    mut try_once: impl FnMut(&str) -> Result<(), CasError>,
+) -> Result<(), CasError> {
     let first_line = message.lines().next().unwrap_or("graph commit");
     let mut attempt = 0;
     loop {
-        match cas_main_once(repo, expected, new, first_line) {
+        match try_once(first_line) {
             Err(CasError::Git(e)) if e.code() == ErrorCode::Locked => {
                 if attempt >= cfg.lock_retries {
                     return Err(CasError::LockContention);
