@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.4.1 — 2026-12-07
+
+### Added
+
+- **Warning on retiring an adopted seat or teamspace.** `plan seat retire` and `plan teamspace retire` of an adopted object now warn that the retire closes the tab or the whole workspace, and name the `release` command that stops management without closing anything.
+- **Next step after `seat adopt`.** Applying a seat adoption prints a hint to run `/seat` in the adopted tab.
+- **`plan --help` lists the plan commands**, with a note to use `release`, not `retire`, for adopted objects. `undo --help` points agents at `plan undo <action>`.
+
+### Changed
+
+- **Faster CLI reads.** On a benchmark instance (6 teamspaces, 30 seats, 30 clones, 250 commits), release build: `doctor` through Herdr about 170 ms to 16 ms, `roster` about 460 ms to 90 ms, `log` on a dormant seat about 400 ms to 70 ms, `list` through Herdr about 50 ms to 10 ms, the `seat` hook prompt about 30 ms to 9 ms.
+- **Bounded prediction scans and shorter repository lock holds** (hg-299): unconsumed prediction effects are read with a bounded query, and the main-branch compare-and-swap runs outside the repository lock.
+- **Onboarding guide restructured** (`docs/onboarding.md`): a glossary, a node-manager callout before the first adoption, how a running agent picks up its seat, a day-2 cheat sheet, and undo, release and uninstall in one section.
+- **Skills.** `graph` and `seat` explain `apply` exit code 3 (still running: poll the admitted operation, do not apply again) and how to monitor; `adopt` gains a preflight and notes on several tabs, worktrees and harnesses. Rerun `herdr-graph setup claude` and `setup codex` to install them.
+- Internal restructuring of the plan kinds, threads effects and templates modules, with no change to record formats.
+
+### Fixed
+
+- **Teamspace resurrect and tombstoned clones.** `plan teamspace resurrect` now uses the same rules as release and undo for which clones it revives.
+- **Threads seat refusals could be overwritten** by a concurrent inspection of the seat map; refusals are now returned from the inspection itself.
+
 ## v0.4.0 — 2026-11-27
 
 ### Added
