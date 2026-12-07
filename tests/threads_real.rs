@@ -655,7 +655,7 @@ async fn production_discovery_reaches_real_threads_daemon() {
         kinds,
         plans: plans.clone(),
         store: store.clone(),
-        journal,
+        journal: journal.clone(),
         writer: writer.clone(),
         clock,
         instance: graph_root.clone(),
